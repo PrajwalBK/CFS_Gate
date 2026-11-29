@@ -22,6 +22,8 @@ import uuid
 import cv2
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 from app.snapshots.proof import proof_jpeg
 
 log = logging.getLogger('gate.cloud')
@@ -81,16 +83,39 @@ class ProsperSession:
             self.events_url = f'{self.base_url}/api/v1/gate/events'
         self.site_id = (settings.prosper_site_id or '').strip()
         self.client_id = (getattr(settings, 'prosper_client_id', None) or '').strip()
-        self.session = requests.Session()
+        self.session = self._create_session()
         self._token: Optional[str] = None
         self._token_expires_at: float = 0.0
         self._last_auth_attempt: float = 0.0
-        self._auth_cooldown_seconds: float = 30.0
+        self._auth_cooldown_seconds: float = 1.0  # Rapid token refresh within 1 second
         # A configured bearer token can expire.  After a 401, fall back to the
         # username/password login flow instead of retrying the same stale token
         # forever and leaving the outbox permanently offline.
         self._force_dynamic_auth: bool = False
         self._lock = threading.Lock()
+
+    def _create_session(self) -> requests.Session:
+        s = requests.Session()
+        retries = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            backoff_factor=0.3,
+            status_forcelist=[502, 503, 504],
+            raise_on_status=False
+        )
+        adapter = HTTPAdapter(max_retries=retries, pool_connections=10, pool_maxsize=20)
+        s.mount('https://', adapter)
+        s.mount('http://', adapter)
+        return s
+
+    def _reset_session(self):
+        with self._lock:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+            self.session = self._create_session()
 
     def get_auth_headers(self) -> Dict[str, str]:
         """Return Authorization or API key headers, along with X-Site-Id and X-Client-Id."""
@@ -159,6 +184,7 @@ class ProsperSession:
                             break
 
                     if self._token:
+                        self._last_auth_attempt = 0.0
                         headers['Authorization'] = f'Bearer {self._token}'
                     elif res is not None:
                         if res.status_code == 423:
@@ -277,18 +303,23 @@ class ProsperSession:
 
         try:
             res = self.session.post(url, json=payload, headers=headers, timeout=15)
+        except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as e:
+            self.last_api_response = {'status_code': 0, 'json': {}, 'text': str(e)}
+            log.info('prosper_gate_event_ssl_retry: %s. Resetting session and retrying immediately.', e)
+            self._reset_session()
+            with self._lock:
+                self._last_auth_attempt = 0.0
             try:
-                self.last_api_response = {
-                    'status_code': res.status_code,
-                    'json': res.json() if res.content else {},
-                    'text': res.text
-                }
-            except Exception:
-                self.last_api_response = {
-                    'status_code': res.status_code,
-                    'json': {},
-                    'text': res.text
-                }
+                fresh_headers = self.get_auth_headers()
+                if 'Authorization' in fresh_headers or 'x-api-key' in fresh_headers:
+                    fresh_headers['Content-Type'] = 'application/json'
+                    res = self.session.post(url, json=payload, headers=fresh_headers, timeout=15)
+                else:
+                    return 'OFFLINE'
+            except Exception as retry_err:
+                self.last_api_response = {'status_code': 0, 'json': {}, 'text': str(retry_err)}
+                log.info('prosper_gate_event_network_offline: %s. Dispatch buffered locally in database.', retry_err)
+                return 'OFFLINE'
         except requests.exceptions.RequestException as e:
             self.last_api_response = {'status_code': 0, 'json': {}, 'text': str(e)}
             log.info('prosper_gate_event_network_offline: %s. Dispatch buffered locally in database.', e)
@@ -297,6 +328,19 @@ class ProsperSession:
             self.last_api_response = {'status_code': 0, 'json': {}, 'text': str(e)}
             log.warning('prosper_gate_event_post_exception: %s', e)
             return 'OFFLINE'
+
+        try:
+            self.last_api_response = {
+                'status_code': res.status_code,
+                'json': res.json() if res.content else {},
+                'text': res.text
+            }
+        except Exception:
+            self.last_api_response = {
+                'status_code': res.status_code,
+                'json': {},
+                'text': res.text
+            }
 
         if res.status_code in (200, 201):
             resp_data = res.json() if res.content else {}
@@ -308,12 +352,13 @@ class ProsperSession:
             # Return response data so caller can extract visitDatabaseId for GATE_OUT
             return resp_data if resp_data else True
         if res.status_code == 401:
-            # 401 Unauthorized: token expired or rejected by cloud
+            # 401 Unauthorized: token expired or rejected by cloud - immediate refresh within next second
             log.warning('prosper_gate_event_rejected_401: %s %s', res.status_code, res.text[:300],
                         extra={'status_code': res.status_code, 'body': res.text[:300]})
             with self._lock:
                 self._token = None
                 self._token_expires_at = 0.0
+                self._last_auth_attempt = 0.0
                 self._force_dynamic_auth = True
             return 'OFFLINE'
         if res.status_code == 409:
@@ -385,6 +430,21 @@ class ProsperSession:
 
         try:
             res = self.session.put(url, json=payload, headers=headers, timeout=25)
+        except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as e:
+            log.info('prosper_put_images_ssl_retry: %s. Resetting session and retrying immediately.', e)
+            self._reset_session()
+            with self._lock:
+                self._last_auth_attempt = 0.0
+            try:
+                fresh_headers = self.get_auth_headers()
+                if 'Authorization' in fresh_headers or 'x-api-key' in fresh_headers:
+                    fresh_headers['Content-Type'] = 'application/json'
+                    res = self.session.put(url, json=payload, headers=fresh_headers, timeout=25)
+                else:
+                    return 'OFFLINE'
+            except Exception as retry_err:
+                log.info('prosper_put_images_network_offline: %s. Deferred upload buffered locally.', retry_err)
+                return 'OFFLINE'
         except requests.exceptions.RequestException as e:
             log.info('prosper_put_images_network_offline: %s. Deferred upload buffered locally.', e)
             return 'OFFLINE'
@@ -405,6 +465,7 @@ class ProsperSession:
             with self._lock:
                 self._token = None
                 self._token_expires_at = 0.0
+                self._last_auth_attempt = 0.0
                 self._force_dynamic_auth = True
             return 'OFFLINE'
 
@@ -531,6 +592,11 @@ class CloudOutboxDispatcher:
         """Trigger an immediate offline backlog sweep and return the number of pending items queued."""
         if not self.enabled or not self.repository:
             return 0
+        if hasattr(self.repository, 'reset_cloud_failures'):
+            try:
+                self.repository.reset_cloud_failures()
+            except Exception:
+                pass
         self._sweep_offline_backlog()
         return self.status()['pending_count']
 
@@ -1003,7 +1069,7 @@ class CloudOutboxDispatcher:
         if not self.enabled or not self.repository:
             return
         try:
-            unsynced = self.repository.get_unsynced_confirmed_events(limit=20)
+            unsynced = self.repository.get_unsynced_confirmed_events(limit=100)
             if not unsynced:
                 return
 
