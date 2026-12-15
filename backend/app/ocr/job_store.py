@@ -342,7 +342,7 @@ class OCRJobStore:
         """Return persisted OCR crops linked to an event for operator review."""
         with self.connection() as db:
             rows = db.execute(
-                "SELECT id, crop, metadata, validation FROM jobs "
+                "SELECT id, crop, metadata, validation, state FROM jobs "
                 "WHERE event_id=? OR metadata LIKE ? ORDER BY id",
                 (event_id, f'%\"event_id\": \"{event_id}\"%'),
             ).fetchall()
@@ -354,16 +354,24 @@ class OCRJobStore:
                 if not crop_path.is_file():
                     continue
                 validation = json.loads(row['validation']) if row['validation'] else {}
+                norm_text = validation.get('normalized_text')
+                # If job was cancelled or pending when event finished, skip unread pending crops
+                # so the UI is not flooded with "OCR pending" cards
+                if row['state'] == 'PENDING' and not norm_text:
+                    continue
                 result.append({
                     'id': str(row['id']),
                     'camera_id': (meta.get('frame') or {}).get('camera_id'),
                     'timestamp': (meta.get('frame') or {}).get('timestamp'),
-                    'slot_position': meta.get('slot_position', 'FRONT'),
+                    'slot_position': meta.get('slot_position', 'CONTAINER_1'),
                     'path': row['crop'],
-                    'normalized_text': validation.get('normalized_text'),
+                    'normalized_text': norm_text,
                 })
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
+        # Cap display at top 20 representative crops to keep UI clean and fast
+        if len(result) > 20:
+            result = result[:20]
         return result
 
     def crop_path(self, job_id):

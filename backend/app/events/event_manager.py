@@ -177,6 +177,10 @@ class EventManager:
             act_sess = self.runtime.passage_sessions.get_active_session(obs.gate_id, container_slot=slot_name)
             if not act_sess and slot_name == 'CONTAINER_1':
                 act_sess = self.runtime.passage_sessions.get_active_session(obs.gate_id)
+            if not act_sess:
+                gate_sessions = self.runtime.passage_sessions.get_all_active_sessions(obs.gate_id)
+                if gate_sessions:
+                    act_sess = gate_sessions[0]
             if act_sess and act_sess.event_id and not getattr(act_sess, 'finalized', False):
                 target_event_id = act_sess.event_id
 
@@ -200,13 +204,14 @@ class EventManager:
         evidence.confirmed = confirmed
 
         # Gate cloud dispatch behind passage session completion or multi-read consensus:
-        # If the runtime has an active passage session for this lane, do NOT prematurely dispatch a Stage 1 POST
-        # with an unverified single-frame OCR read (which could be an optical typo or chassis marking).
-        # The authoritative passage session finalization in runtime._commit_passage_session() will dispatch
+        # If the runtime has a passage session manager for gates, do NOT prematurely dispatch a Stage 1 POST
+        # with an unverified single-frame dwell OCR read.
+        # Authoritative passage session finalization in runtime._commit_passage_session() will dispatch
         # the single 100% consensus container event with clean multi-camera proof.
+        has_passage_system = bool(self.runtime and getattr(self.runtime, 'passage_sessions', None))
         has_active_passage_session = False
         recent_lane_finalized = False
-        if self.runtime and getattr(self.runtime, 'passage_sessions', None):
+        if has_passage_system:
             act_sess = self.runtime.passage_sessions.get_active_session(obs.gate_id, container_slot=slot_name)
             if not act_sess and slot_name == 'CONTAINER_1':
                 act_sess = self.runtime.passage_sessions.get_active_session(obs.gate_id)
@@ -226,7 +231,8 @@ class EventManager:
         )
 
         should_dispatch_post = (
-            obs.confirmed and is_ocr_valid
+            not has_passage_system
+            and obs.confirmed and is_ocr_valid
             and not has_active_passage_session
             and not recent_lane_finalized
             and (event_id not in self._dispatched_events)
@@ -280,8 +286,9 @@ class EventManager:
             event_id, created = self.repository.save_observation(
                 obs, self.snapshots, self.settings.dedup_seconds, additional_frames, **options
             )
+        has_passage_system = bool(self.runtime and getattr(self.runtime, 'passage_sessions', None))
         has_active_passage_session = False
-        if self.runtime and getattr(self.runtime, 'passage_sessions', None):
+        if has_passage_system:
             slot_pos_raw = getattr(obs, 'slot_position', 'CONTAINER_1') or 'CONTAINER_1'
             if str(slot_pos_raw).upper() in ('FRONT', 'SINGLE', 'CONTAINER_1', '1', 'NONE', ''):
                 slot_name = 'CONTAINER_1'
@@ -302,7 +309,8 @@ class EventManager:
             and is_valid_iso_6346(obs.ocr.normalized_text)
         )
         should_dispatch_post = (
-            obs.confirmed and is_ocr_valid
+            not has_passage_system
+            and obs.confirmed and is_ocr_valid
             and not has_active_passage_session
             and (event_id not in self._dispatched_events)
         )

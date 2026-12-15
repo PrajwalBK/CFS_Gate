@@ -73,36 +73,44 @@ def clear_alerts(request: Request):
 # =========================================================================
 
 class ToggleAlertPayload(BaseModel):
-    enabled: bool
+    enabled: Optional[bool] = None
+    external_siren_enabled: Optional[bool] = None
+    local_siren_enabled: Optional[bool] = None
 
 class TestSirenPayload(BaseModel):
     duration_seconds: float = 8.0
+    target: str = 'all'  # 'all', 'external', 'local'
 
 @router.get('/out-gate/status')
 def get_out_gate_alert_status():
-    """Return diagnostic status of Out-Gate Alert system, USB relay connection, and execution logs."""
+    """Return diagnostic status of Out-Gate Alert system, USB relay connection, local machine siren, and execution logs."""
     from app.alerts.alert_manager import get_alert_manager
     return get_alert_manager().get_status()
 
 @router.post('/out-gate/toggle')
 def toggle_out_gate_alert(payload: ToggleAlertPayload):
-    """Enable or disable the Out-Gate Alert system persistently."""
+    """Enable or disable the Out-Gate Alert master switch, external siren, or local machine siren persistently."""
     from app.alerts.alert_manager import get_alert_manager
     mgr = get_alert_manager()
-    mgr.set_master_switch(payload.enabled)
+    if payload.enabled is not None:
+        mgr.set_master_switch(payload.enabled)
+    if payload.external_siren_enabled is not None:
+        mgr.set_external_siren(payload.external_siren_enabled)
+    if payload.local_siren_enabled is not None:
+        mgr.set_local_siren(payload.local_siren_enabled)
     return mgr.get_status()
 
 @router.post('/out-gate/test')
 def test_out_gate_siren(payload: TestSirenPayload):
-    """Trigger manual test of the external siren via USB relay for specified duration (default 8s)."""
+    """Trigger manual test of the siren (external, local machine, or both) for specified duration (default 8s)."""
     from app.alerts.alert_manager import get_alert_manager
     mgr = get_alert_manager()
-    success = mgr.trigger_test_siren(payload.duration_seconds)
-    return {'status': 'triggered' if success else 'failed', 'duration': payload.duration_seconds}
+    success = mgr.trigger_test_siren(payload.duration_seconds, target=payload.target)
+    return {'status': 'triggered' if success else 'failed', 'duration': payload.duration_seconds, 'target': payload.target}
 
 @router.post('/out-gate/siren-off')
 def stop_out_gate_siren():
-    """Immediately command USB relay OFF and silence the external siren."""
+    """Immediately command USB relay OFF, stop local machine siren, and silence all sirens."""
     from app.alerts.alert_manager import get_alert_manager
     mgr = get_alert_manager()
     mgr.stop_siren()
@@ -113,4 +121,12 @@ def get_out_gate_alert_logs():
     """Return full historical log of Out-Gate alert evaluations and siren triggers."""
     from app.alerts.alert_manager import get_alert_manager
     return get_alert_manager()._logs
+
+@router.post('/out-gate/logs/clear')
+def clear_out_gate_alert_logs():
+    """Clear all historical Out-Gate alert logs."""
+    from app.alerts.alert_manager import get_alert_manager
+    mgr = get_alert_manager()
+    mgr.clear_history()
+    return {'status': 'cleared', 'count': 0}
 

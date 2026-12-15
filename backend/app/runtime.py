@@ -26,7 +26,7 @@ from app.domain import Frame, Detection, OCRRead, Validation, utcnow
 from app.events.cloud_dispatcher import CloudOutboxDispatcher
 from app.events.event_manager import EventManager
 from app.events.gate_logic import update_direction
-from app.events.occupancy import ViewOccupancy, containment
+from app.events.occupancy import ViewOccupancy, containment, Occupancy, ContainerSlot
 from app.events.passages import PassageCollector
 from app.metrics import Metrics
 from app.ocr.container_ocr import crop_identification
@@ -37,6 +37,7 @@ from app.ocr.fast_selector import FastFrameSelector
 from app.events.pipeline_profiler import PipelineProfiler, LatencyRecord
 from app.events.passage_session import PassageSessionManager
 from app.events.passage_outbox import PassageOutbox
+from app.events.retention import EventRetentionService
 
 log = logging.getLogger('gate')
 
@@ -93,6 +94,7 @@ class GateRuntime:
         self.ocr_factory = ocr_factory or create_ocr_engine
         self.metrics = Metrics()
         self.alerts = deque(maxlen=30)
+        self.retention = EventRetentionService(settings, repository=self.repository, snapshots=self.snapshots)
         self.dispatcher = CloudOutboxDispatcher(settings, self.metrics, repository=self.repository, snapshots=self.snapshots, runtime=self)
         self.events = EventManager(settings, repository, snapshots, dispatcher=self.dispatcher, runtime=self)
         self.validator = ContainerValidator()
@@ -158,6 +160,7 @@ class GateRuntime:
         if self.settings.pipeline_enabled:
             self.start_processing()
         self.dispatcher.start()
+        self.retention.start()
         if self.settings.camera_discovery_enabled and self.settings.deployment_mode != 'test':
             thread = threading.Thread(target=self._discovery_loop, name='gate-camera-discovery', daemon=True)
             self._threads.append(thread)
@@ -418,7 +421,8 @@ class GateRuntime:
         with self._camera_locks[camera_id]:
             index = next(i for i, c in enumerate(self.cameras) if c.id == camera_id)
             original = self.cameras[index]
-            lane = {'ENTRY': 'lane-in', 'EXIT': 'lane-out', 'UNKNOWN': 'unassigned-' + camera_id}[direction]
+            default_lane = 'lane-in' if 'in' in camera_id.lower() else ('lane-out' if 'out' in camera_id.lower() else 'lane-in')
+            lane = {'ENTRY': 'lane-in', 'EXIT': 'lane-out'}.get(direction, default_lane)
             values = {'role': role, 'direction': direction, 'gate_id': lane,
                       'name': f"View {index + 1} · {direction} · {role.replace('_', ' ').title()}",
                       'line_axis': None, 'ocr_roi': (0, 0, 1, 1)}
@@ -542,6 +546,7 @@ class GateRuntime:
                 self.model_status['detector'] = 'READY'
                 self.ocr = self.ocr_factory(self.settings)
                 self.model_status['ocr'] = 'READY'
+                self.model_status['error_type'] = None
                 if self._stop.is_set():
                     return
                 log.info('models_loaded')
@@ -571,6 +576,7 @@ class GateRuntime:
     def stop(self):
         self._stop.set()
         self._discovery_wake.set()
+        self.retention.stop()
         self.dispatcher.stop()
         cameras_stopped = self.manager.stop()
         for thread in list(self._threads):
@@ -666,12 +672,12 @@ class GateRuntime:
             d for d in detections
             if getattr(d, 'class_name', '') in ('container', 'container_object')
             and len(getattr(d, 'bbox', [])) == 4
-            and (d.bbox[2] - d.bbox[0]) >= 40.0
-            and (d.bbox[3] - d.bbox[1]) >= 30.0
-            and ((d.bbox[2] - d.bbox[0]) * (d.bbox[3] - d.bbox[1])) >= 1500.0
+            and (d.bbox[2] - d.bbox[0]) >= 30.0
+            and (d.bbox[3] - d.bbox[1]) >= 20.0
+            and ((d.bbox[2] - d.bbox[0]) * (d.bbox[3] - d.bbox[1])) >= 1000.0
             and (
                 (d.bbox[0] <= 5.0 or d.bbox[1] <= 5.0 or d.bbox[2] >= (w_frame - 5.0) or d.bbox[3] >= (h_frame - 5.0))
-                or ((d.bbox[2] - d.bbox[0]) / max(d.bbox[3] - d.bbox[1], 1.0)) >= 0.45
+                or ((d.bbox[2] - d.bbox[0]) / max(d.bbox[3] - d.bbox[1], 1.0)) >= 0.20
             )
         ]
         # Sort primary containers along camera direction/axis so CONTAINER_1 and CONTAINER_2 are consistent
@@ -692,6 +698,14 @@ class GateRuntime:
                 slot_key = f"CONTAINER_{idx + 1}"
                 c_track = next((t for t in tracks if t.detection == c_det or iou(t.detection.bbox, c_det.bbox) >= 0.25), None)
                 c_track_id = c_track.id if c_track else idx + 1
+                if len(primary_containers) == 1 and hasattr(self, 'passage_sessions'):
+                    s1 = self.passage_sessions.get_active_session(camera.gate_id, container_slot='CONTAINER_1')
+                    s2 = self.passage_sessions.get_active_session(camera.gate_id, container_slot='CONTAINER_2')
+                    if s2 and (c_track_id in s2.tracks_by_camera.get(camera.id, set()) or c_track_id == s2.track_id):
+                        slot_key = 'CONTAINER_2'
+                    elif s1 and (c_track_id not in s1.tracks_by_camera.get(camera.id, set()) and c_track_id != s1.track_id):
+                        if s1.confirmed_container_number or s1.confirmed_iso_code in ('22G1', '20G1', '20FT') or s1.clear_since is not None:
+                            slot_key = 'CONTAINER_2'
 
                 c_box = c_det.bbox
                 c_dets = [c_det]
@@ -749,8 +763,8 @@ class GateRuntime:
             else:
                 active_slot_session = self.passage_sessions.get_active_session(camera.gate_id, container_slot=target_slot)
 
-            # Record if there is an active session, OR if container_number is directly visible
-            if container_dets and (active_slot_session or has_cntr_number):
+            # Record if container detections exist
+            if container_dets:
                 self.passage_sessions.record_frame(
                     camera.id, camera.gate_id, camera.direction,
                     frame.image, frame.timestamp, detections,
@@ -764,8 +778,8 @@ class GateRuntime:
                     for c in self.cameras
                 )
                 time_since_seen = abs((frame.timestamp - active_slot_session.last_seen).total_seconds()) if active_slot_session else 999.0
-                cross_window = max(float(getattr(self.settings, 'cross_camera_view_window_seconds', 25.0) or 25.0), 20.0)
-                if not lane_occupied and (not active_slot_session or time_since_seen >= cross_window):
+                cross_window = max(float(getattr(self.settings, 'cross_camera_view_window_seconds', 2.5) or 2.5), float(getattr(self.settings, 'gate_clear_seconds', 2.0)))
+                if not lane_occupied and (not active_slot_session or time_since_seen >= float(getattr(self.settings, 'gate_clear_seconds', 2.0))):
                     self.passage_sessions.mark_clearing(camera.gate_id, frame.timestamp)
 
         # Check and finalize ready passage sessions
@@ -805,7 +819,18 @@ class GateRuntime:
             with self._state_lock:
                 occupancy = occupant.current
                 if occupancy is None:
-                    continue
+                    active_sess = self.passage_sessions.get_active_session(camera.gate_id, container_slot='CONTAINER_1') if hasattr(self, 'passage_sessions') else None
+                    if active_sess:
+                        base_orig = f'dwell:{camera.id}:{active_sess.session_id}'
+                        slots = {'FRONT': ContainerSlot('SINGLE', f'{base_orig}:single', (0.0, 0.0, 1.0, 1.0), (0.5, 0.5), frame.timestamp, frame.timestamp, frame.timestamp, event_id=active_sess.event_id)}
+                        occupancy = occupant.current = Occupancy(
+                            frame.source_id, base_orig, (0.0, 0.0, 1.0, 1.0), (0.5, 0.5),
+                            active_sess.created_at, frame.timestamp, frame.timestamp,
+                            event_id=active_sess.event_id, is_twin=False, slots=slots, active_slot='SINGLE',
+                            provisional_event_id=active_sess.event_id, provisional_event_ids={'CONTAINER_1': active_sess.event_id}
+                        )
+                    else:
+                        continue
 
                 slot_pos = 'CONTAINER_1'
                 if len(primary_containers) >= 2:
@@ -830,6 +855,19 @@ class GateRuntime:
                     slot_pos = getattr(occupancy, 'active_slot', 'CONTAINER_1')
                     if slot_pos in ('SINGLE', 'FRONT'):
                         slot_pos = 'CONTAINER_1'
+                    s1 = self.passage_sessions.get_active_session(camera.gate_id, container_slot='CONTAINER_1') if hasattr(self, 'passage_sessions') else None
+                    s2 = self.passage_sessions.get_active_session(camera.gate_id, container_slot='CONTAINER_2') if hasattr(self, 'passage_sessions') else None
+                    if s2 and (track.id in s2.tracks_by_camera.get(camera.id, set()) or track.id == s2.track_id):
+                        slot_pos = 'CONTAINER_2'
+                    elif s1 and (track.id not in s1.tracks_by_camera.get(camera.id, set()) and track.id != s1.track_id):
+                        if s1.confirmed_container_number or s1.confirmed_iso_code in ('22G1', '20G1', '20FT') or s1.clear_since is not None:
+                            slot_pos = 'CONTAINER_2'
+                        else:
+                            slot_pos = 'CONTAINER_1'
+                    else:
+                        slot_pos = getattr(occupancy, 'active_slot', 'CONTAINER_1')
+                        if slot_pos in ('SINGLE', 'FRONT'):
+                            slot_pos = 'CONTAINER_1'
 
                 active_slot_obj = getattr(occupancy, 'slots', {}).get(slot_pos)
                 if active_slot_obj and active_slot_obj.closed and getattr(occupancy, 'clear_since', None) is not None:
@@ -910,6 +948,35 @@ class GateRuntime:
                     ts_since_last = float('inf')
                 if state['pending'] or state['done']:
                     continue
+
+                # Early-stop for text crops: if active passage session already confirmed container number / iso code,
+                # stop queueing redundant text crops of the same code!
+                active_sess = None
+                if hasattr(self, 'passage_sessions'):
+                    if event_id:
+                        active_sess = self.passage_sessions.get_session_by_event_id(event_id)
+                    if not active_sess:
+                        active_sess = self.passage_sessions.get_active_session(camera.gate_id, container_slot=slot_pos)
+                if active_sess:
+                    if active_sess.finalized:
+                        continue
+                    # Only early-stop container_number OCR once cross-camera verified (2+ cameras or 3+ high-conf frames)
+                    # so Camera 2 and Camera 3 ALWAYS cross-verify Camera 1 and catch single-camera misreads!
+                    is_verified = active_sess.is_cross_camera_verified() if hasattr(active_sess, 'is_cross_camera_verified') else bool(active_sess.confirmed_container_number)
+                    if track.detection.class_name == 'container_number' and is_verified:
+                        continue
+                    if track.detection.class_name == 'iso_code' and active_sess.confirmed_iso_code:
+                        continue
+                    is_sess_track = (
+                        track.id in active_sess.tracks_by_camera.get(camera.id, set())
+                        or track.id == active_sess.track_id
+                        or not active_sess.tracks_by_camera.get(camera.id)
+                    )
+                    if is_sess_track:
+                        if track.detection.class_name == 'container_number' and is_verified:
+                            continue
+                        if track.detection.class_name == 'iso_code' and active_sess.confirmed_iso_code:
+                            continue
                 is_stat = bool((active_slot_obj and active_slot_obj.stationary) or getattr(occupancy, 'stationary', False))
                 effective_interval = 0.20 if not is_stat else self.settings.ocr_interval_seconds
                 if state.get('last_ocr_ts') is not None and ts_since_last < effective_interval:
@@ -919,9 +986,16 @@ class GateRuntime:
                 if state.get('done'):
                     continue
                 has_text_det = any(d.class_name in ('container_number', 'iso_code') for d in detections)
-                max_samples = max(30, self.settings.ocr_max_attempts * 3) if has_text_det else max(15, self.settings.ocr_max_attempts)
-                if state.get('samples', 0) >= max_samples:
-                    continue
+                if track.detection.class_name == 'container':
+                    if has_text_det and state.get('samples', 0) >= 2:
+                        continue
+                    if not has_text_det and state.get('samples', 0) >= 3:
+                        continue
+                else:
+                    has_confirmed = bool(active_sess and active_sess.confirmed_container_number)
+                    max_samples = min(6, self.settings.ocr_max_attempts + 2) if has_confirmed else 16
+                    if state.get('samples', 0) >= max_samples:
+                        continue
                 min_hits = 1 if track.detection.class_name in ('container_number', 'iso_code') else min(2, self.settings.min_track_hits)
                 if track.hits < min_hits:
                     continue
@@ -1121,10 +1195,10 @@ class GateRuntime:
                 elif cls_name == 'iso_code':
                     feet_candidates.append(d)
 
-            # Enforce minimum physical dimensions (at least 55px wide, 16px high)
+            # Enforce reasonable physical dimensions (at least 30px wide, 10px high)
             cointainer_candidates = [
                 d for d in cointainer_candidates
-                if (d.bbox[2] - d.bbox[0]) >= 55.0 and (d.bbox[3] - d.bbox[1]) >= 16.0
+                if (d.bbox[2] - d.bbox[0]) >= 30.0 and (d.bbox[3] - d.bbox[1]) >= 10.0
             ]
             cointainer_candidates.sort(
                 key=lambda d: (d.confidence or 0.8) * math.sqrt(max(1.0, d.bbox[2]-d.bbox[0]) * max(1.0, d.bbox[3]-d.bbox[1])),
@@ -1132,7 +1206,7 @@ class GateRuntime:
             )
             feet_candidates = [
                 d for d in feet_candidates
-                if (d.bbox[2] - d.bbox[0]) >= 24.0 and (d.bbox[3] - d.bbox[1]) >= 14.0
+                if (d.bbox[2] - d.bbox[0]) >= 16.0 and (d.bbox[3] - d.bbox[1]) >= 8.0
             ]
             feet_candidates.sort(key=lambda d: d.confidence, reverse=True)
             targeted_text_seen = bool(cointainer_candidates or feet_candidates)
@@ -1325,6 +1399,8 @@ class GateRuntime:
                 prior = self.ocr_store.evidence(job.origin_key, self.settings.ocr_max_attempts)
                 self.ocr_store.complete(job_id, prior.event_id or getattr(job, 'event_id', None))
                 return
+
+
         prior = self.ocr_store.evidence(job.origin_key, self.settings.ocr_max_attempts)
         if prior.event_id:
             prior_ev = self.repository.event(prior.event_id)
@@ -1556,7 +1632,7 @@ class GateRuntime:
                 for cam_id, cand_list in (session.captured_frames or {}).items():
                     if session.confirmed_container_number:
                         break
-                    for f_cand in sorted(cand_list, key=lambda f: f.quality_score, reverse=True)[:3]:
+                    for f_cand in sorted(cand_list, key=lambda f: f.quality_score, reverse=True):
                         if f_cand.image is None or getattr(f_cand.image, 'size', 0) == 0:
                             continue
                         img_h, img_w = f_cand.image.shape[:2]
@@ -1573,34 +1649,79 @@ class GateRuntime:
                             if crop.size > 0:
                                 r = self.ocr.read(crop)
                                 val = self.validator.validate(r)
-                                if val and val.valid_check_digit:
+                                if val and not val.valid_check_digit:
+                                    rec_box = recover_boxed_check_digit(crop, r.raw_text)
+                                    if rec_box and rec_box != r.raw_text:
+                                        rec_v = self.validator.validate(OCRRead(rec_box, r.confidence))
+                                        if rec_v and rec_v.valid_check_digit:
+                                            val = rec_v
+                                    if not val.valid_check_digit:
+                                        vis_txt = recover_visual_confusion(r.raw_text) or recover_zero_o_confusion(r.raw_text)
+                                        if vis_txt and vis_txt != r.raw_text:
+                                            rec_v = self.validator.validate(OCRRead(vis_txt, r.confidence))
+                                            if rec_v and rec_v.valid_check_digit:
+                                                val = rec_v
+                                if val and (val.valid_check_digit or (len(val.normalized_text or '') == 11 and val.confidence >= 0.40)):
                                     session.add_ocr_candidate(val)
-                                    break
+                                    if session.confirmed_container_number:
+                                        break
                         if session.confirmed_container_number:
                             break
-                        # 2. Next try main container crop on this sharp frame
+                        # 2. Next try targeted ISO 6346 identification zones and container crops on this sharp frame
                         cntr_dets = [d for d in (f_cand.detections or []) if getattr(d, 'class_name', '') in ('container', 'container_object')]
                         for cd in cntr_dets:
                             cy1 = max(0, int(cd.bbox[1]))
                             cy2 = min(img_h, int(cd.bbox[3]))
                             cx1 = max(0, int(cd.bbox[0]))
                             cx2 = min(img_w, int(cd.bbox[2]))
-                            c_crop = f_cand.image[cy1:cy2, cx1:cx2]
-                            if c_crop.size > 0:
-                                r = self.ocr.read(c_crop)
-                                val = self.validator.validate(r)
-                                if val and val.valid_check_digit:
-                                    session.add_ocr_candidate(val)
+                            cw = cx2 - cx1
+                            ch = cy2 - cy1
+                            # Sub-crops prioritized by ISO 6346 marking standards:
+                            # Zone 1: Top-Right Quadrant (standard container number & ISO code position)
+                            # Zone 2: Mid/Lower-Right (door center markings)
+                            # Zone 3: Full container body crop
+                            crops_to_try = []
+                            if cw >= 80 and ch >= 60:
+                                crops_to_try.append(f_cand.image[cy1:min(img_h, cy1 + int(ch * 0.50)), max(0, cx1 + int(cw * 0.45)):cx2])
+                                crops_to_try.append(f_cand.image[max(0, cy1 + int(ch * 0.35)):min(img_h, cy1 + int(ch * 0.85)), max(0, cx1 + int(cw * 0.45)):cx2])
+                            crops_to_try.append(f_cand.image[cy1:cy2, cx1:cx2])
+
+                            for c_crop in crops_to_try:
+                                if c_crop is not None and getattr(c_crop, 'size', 0) > 0:
+                                    r = self.ocr.read(c_crop)
+                                    val = self.validator.validate(r)
+                                    if val and not val.valid_check_digit:
+                                        rec_box = recover_boxed_check_digit(c_crop, r.raw_text)
+                                        if rec_box and rec_box != r.raw_text:
+                                            rec_v = self.validator.validate(OCRRead(rec_box, r.confidence))
+                                            if rec_v and rec_v.valid_check_digit:
+                                                val = rec_v
+                                        if not val.valid_check_digit:
+                                            vis_txt = recover_visual_confusion(r.raw_text) or recover_zero_o_confusion(r.raw_text)
+                                            if vis_txt and vis_txt != r.raw_text:
+                                                rec_v = self.validator.validate(OCRRead(vis_txt, r.confidence))
+                                                if rec_v and rec_v.valid_check_digit:
+                                                    val = rec_v
+                                    if val and (val.valid_check_digit or (len(val.normalized_text or '') == 11 and val.confidence >= 0.40)):
+                                        session.add_ocr_candidate(val)
+                                        if session.confirmed_container_number:
+                                            break
+                                if session.confirmed_container_number:
                                     break
+                            if session.confirmed_container_number:
+                                break
                         if session.confirmed_container_number:
                             break
 
             event_id = self.repository.finalize_passage_session(session, self.snapshots)
             self.passage_outbox.complete(session.event_id)
             self.passage_sessions.acknowledge(session.event_id)
+            # Unconditionally cancel pending OCR crops for this finalized passage so the queue stays lean
+            self.ocr_store.cancel_event_pending(session.event_id)
+            if event_id and event_id != session.event_id:
+                self.ocr_store.cancel_event_pending(event_id)
             event = self.repository.event(event_id)
             if event and event.get('status') == 'CONFIRMED' and event.get('container_number'):
-                self.ocr_store.cancel_event_pending(event_id)
                 if hasattr(self.dispatcher, 'mark_evidence_ready'):
                     self.dispatcher.mark_evidence_ready(event_id)
                 stage = 'PUT' if event.get('cloud_event_id') else 'POST'
@@ -1627,8 +1748,16 @@ class GateRuntime:
                     'snapshot_count': len(event.get('snapshots') or [])
                 })
         except Exception as exc:
-            self.passage_outbox.retry(session.event_id, type(exc).__name__)
-            log.warning('passage_session_finalization_error', extra={'error': str(exc)})
+            err_name = type(exc).__name__
+            if err_name == 'IntegrityError':
+                # Permanent DB constraint error (e.g. duplicate/retired session) — retire poison pill
+                self.passage_outbox.complete(session.event_id)
+                log.warning('passage_session_finalization_retired_integrity_error',
+                            extra={'event_id': session.event_id, 'error': str(exc)[:200]})
+            else:
+                self.passage_outbox.retry(session.event_id, err_name)
+                log.warning('passage_session_finalization_error',
+                            extra={'event_id': session.event_id, 'error': str(exc)[:200]})
 
     def _ocr_loop(self):
         while not self._stop.is_set():

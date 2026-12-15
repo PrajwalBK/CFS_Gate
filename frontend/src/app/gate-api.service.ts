@@ -90,17 +90,23 @@ export interface OutGateAlertLog {
   end_time?: string | null;
   hardware_status: string;
   final_status: string;
+  reason?: string | null;
   error_details?: string | null;
 }
 
 export interface OutGateAlertStatus {
   master_switch_enabled: boolean;
+  external_siren_enabled: boolean;
+  local_siren_enabled: boolean;
   usb_relay_connected: boolean;
   siren_controlled_by_relay: boolean;
   relay_state: 'ON' | 'OFF';
+  local_siren_state: 'ON' | 'OFF';
+  is_siren_active: boolean;
   device_description?: string;
   device_type?: string;
   port?: string | null;
+  local_device_description?: string;
   last_alert_triggered: string | null;
   last_alert_result: string | null;
   recent_logs: OutGateAlertLog[];
@@ -186,9 +192,13 @@ export class GateApi {
     return this.http.get<OutGateAlertStatus>('/api/alerts/out-gate/status').pipe(
       catchError(() => of({
         master_switch_enabled: false,
+        external_siren_enabled: true,
+        local_siren_enabled: true,
         usb_relay_connected: false,
         siren_controlled_by_relay: true,
         relay_state: 'OFF' as const,
+        local_siren_state: 'OFF' as const,
+        is_siren_active: false,
         last_alert_triggered: null,
         last_alert_result: null,
         recent_logs: []
@@ -196,12 +206,13 @@ export class GateApi {
     );
   }
 
-  toggleOutGateAlert(enabled: boolean) {
-    return this.http.post<OutGateAlertStatus>('/api/alerts/out-gate/toggle', {enabled});
+  toggleOutGateAlert(payload: {enabled?: boolean; external_siren_enabled?: boolean; local_siren_enabled?: boolean} | boolean) {
+    const body = typeof payload === 'boolean' ? {enabled: payload} : payload;
+    return this.http.post<OutGateAlertStatus>('/api/alerts/out-gate/toggle', body);
   }
 
-  testOutGateAlert(duration_seconds: number = 8.0) {
-    return this.http.post<{status: string; duration: number}>('/api/alerts/out-gate/test', {duration_seconds});
+  testOutGateAlert(duration_seconds: number = 8.0, target: string = 'all') {
+    return this.http.post<{status: string; duration: number; target: string}>('/api/alerts/out-gate/test', {duration_seconds, target});
   }
 
   stopOutGateAlert() {

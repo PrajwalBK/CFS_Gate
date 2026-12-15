@@ -18,6 +18,8 @@ class AlertConfig:
             config_file = base_dir / "data" / "alert_config.json"
         self.config_file = config_file
         self.enabled: bool = True
+        self.external_siren_enabled: bool = True
+        self.local_siren_enabled: bool = True
         self.siren_duration_seconds: float = 8.0
         self.relay_port: Optional[str] = None
         self.relay_type: str = "auto"  # auto, serial_lctech, hid
@@ -31,6 +33,8 @@ class AlertConfig:
         try:
             data = json.loads(self.config_file.read_text(encoding='utf-8'))
             self.enabled = bool(data.get('enabled', True))
+            self.external_siren_enabled = bool(data.get('external_siren_enabled', True))
+            self.local_siren_enabled = bool(data.get('local_siren_enabled', True))
             self.siren_duration_seconds = float(data.get('siren_duration_seconds', 8.0))
             self.relay_port = data.get('relay_port')
             self.relay_type = data.get('relay_type', 'auto')
@@ -45,6 +49,8 @@ class AlertConfig:
             self.config_file.parent.mkdir(parents=True, exist_ok=True)
             data = {
                 'enabled': self.enabled,
+                'external_siren_enabled': self.external_siren_enabled,
+                'local_siren_enabled': self.local_siren_enabled,
                 'siren_duration_seconds': self.siren_duration_seconds,
                 'relay_port': self.relay_port,
                 'relay_type': self.relay_type
@@ -59,6 +65,14 @@ class AlertConfig:
 
     def set_enabled(self, enabled: bool) -> bool:
         self.enabled = bool(enabled)
+        return self.save()
+
+    def set_external_siren(self, enabled: bool) -> bool:
+        self.external_siren_enabled = bool(enabled)
+        return self.save()
+
+    def set_local_siren(self, enabled: bool) -> bool:
+        self.local_siren_enabled = bool(enabled)
         return self.save()
 
     def is_enabled(self) -> bool:

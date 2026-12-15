@@ -68,6 +68,19 @@ class Database:
                     conn.exec_driver_sql("UPDATE gate_events SET cloud_delivery_state='LEGACY' WHERE cloud_synced=1")
                 if 'cloud_delivery_error' not in cols:
                     conn.exec_driver_sql('ALTER TABLE gate_events ADD COLUMN cloud_delivery_error VARCHAR(256)')
+                if 'expires_at' not in cols:
+                    conn.exec_driver_sql('ALTER TABLE gate_events ADD COLUMN expires_at DATETIME')
+                    try:
+                        conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_gate_events_expires_at ON gate_events (expires_at)')
+                    except Exception:
+                        pass
+                    try:
+                        if self.is_sqlite:
+                            conn.exec_driver_sql("UPDATE gate_events SET expires_at = datetime(coalesce(created_at, timestamp), '+7 days') WHERE expires_at IS NULL")
+                        else:
+                            conn.exec_driver_sql("UPDATE gate_events SET expires_at = DATE_ADD(coalesce(created_at, timestamp), INTERVAL 7 DAY) WHERE expires_at IS NULL")
+                    except Exception:
+                        pass
 
     def initialize(self):
         existing = set(inspect(self.engine).get_table_names())

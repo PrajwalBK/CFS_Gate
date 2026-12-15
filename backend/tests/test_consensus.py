@@ -95,3 +95,19 @@ def test_consensus_majority_and_confidence_overcomes_single_noisy_checksum_match
     assert result.valid_check_digit is True
     assert result.validation_status == 'VALID'
 
+
+def test_consensus_votes_both_letters_and_numbers_and_iso_size():
+    # Frame 1: letter smudge on position 0 ('T' instead of 'I'), digits correct
+    # Frame 2: digit smudge on position 6 ('8' instead of '0'), letters correct
+    # Frame 3: ISO size read has 'C' instead of 'G' ('22C1')
+    reads = [
+        Validation('TLCU1001839', 'TLCU1001839', 0.85, False, False, 'INVALID_CHECK_DIGIT', size_type='22G1'),
+        Validation('ILCU1081839', 'ILCU1081839', 0.88, False, False, 'INVALID_CHECK_DIGIT', size_type='22C1'),
+        Validation('ILCU1001839', 'ILCU1001839', 0.90, True, True, 'VALID', size_type='2261'),
+    ]
+    res = CharacterConsensus.resolve(reads)
+    assert res is not None
+    assert res.normalized_text == 'ILCU1001839'
+    assert res.valid_check_digit is True
+    assert res.size_type == '22G1'
+

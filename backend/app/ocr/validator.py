@@ -21,6 +21,33 @@ SIZE_CODE_PATTERN = re.compile(r'(?<![A-Z0-9])([1-4LMN])\s*([0-9])\s*([GVRHBUTP]
 SIZE_CODE_C_MISTAKE = re.compile(r'(?<![A-Z0-9])([1-4LMN])\s*([0-9])\s*C\s*([0-9A-Z]?)(?![A-Z0-9])', re.IGNORECASE)
 SIZE_CODE_6_MISTAKE = re.compile(r'(?<![A-Z0-9])([1-4LMN])\s*([0-9])\s*6\s*([0-9A-Z]?)(?![A-Z0-9])', re.IGNORECASE)
 
+# Strict ISO 6346 size-type code whitelist (prevents garbage OCR codes like 16G1, 35G4, 46G1, L4BN)
+VALID_ISO_SIZE_PREFIXES = {
+    '20', '22', '25', '26', '28', '29',
+    '40', '42', '45', '48', '49',
+    'L0', 'L2', 'L5',
+    'M0', 'M2', 'M5',
+    'N2', 'N5',
+}
+VALID_ISO_TYPE_CODES = {
+    'G0', 'G1', 'G2', 'G3',
+    'R0', 'R1', 'R2', 'R3',
+    'V0', 'V2', 'V4',
+    'B0', 'B1', 'B3', 'B4', 'B5', 'B6',
+    'U0', 'U1', 'U2', 'U3', 'U4', 'U5', 'U6',
+    'P0', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6',
+    'T0', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9',
+    'H0', 'H1', 'H2', 'H5', 'H6',
+}
+
+
+def is_valid_iso_size_code(code: str | None) -> bool:
+    """Return True if ``code`` is a valid standard 4-char ISO 6346 size-type code."""
+    if not code or len(code) != 4:
+        return False
+    c = code.upper()
+    return c[:2] in VALID_ISO_SIZE_PREFIXES and c[2:] in VALID_ISO_TYPE_CODES
+
 
 def correct_feet_size_codes(text: str) -> str:
     """
@@ -40,6 +67,8 @@ def extract_iso_size_code(code_or_text: str) -> tuple[str | None, str | None]:
     """
     Extract container ISO size-type code (e.g. '45G1', '22G1', '42G1', 'L5G1')
     and human-readable size (e.g. '40 FT HC', '20 FT', '40 FT', '45 FT HC').
+    Strictly validates against ISO 6346 size-type codes so OCR noise (e.g. 16G1, 35G4, 46G1, L4BN)
+    is never stored.
     """
     if not code_or_text:
         return None, None
@@ -47,9 +76,16 @@ def extract_iso_size_code(code_or_text: str) -> tuple[str | None, str | None]:
 
     # 1. ISO size-type code pattern (e.g. 45G1, 22G1, 42G1, L5G1, 22R1)
     # Matches either standalone with boundary/whitespace or appended to container code
-    size_match = re.search(r'(?:(?<![A-Z0-9])|[A-Z]{3}[UJZ]\d{7})([1-4LMN])\s*([0-9])\s*([GVRHBUTP])\s*([0-9A-Z])(?![A-Z0-9])', cleaned.upper())
-    if size_match:
-        iso_code = f'{size_match.group(1)}{size_match.group(2)}{size_match.group(3)}{size_match.group(4)}'
+    for size_match in re.finditer(r'(?:(?<![A-Z0-9])|[A-Z]{3}[UJZ]\d{7})([1-4LMN])\s*([0-9])\s*([GVRHBUTP])\s*([0-9A-Z])(?![A-Z0-9])', cleaned.upper()):
+        c1, c2, c3, c4 = size_match.group(1), size_match.group(2), size_match.group(3), size_match.group(4)
+        # Normalize common 4th-char OCR confusions (e.g. 45GI -> 45G1, 45GL -> 45G1, 45RI -> 45R1, 45GO -> 45G0)
+        if c4 in ('I', 'L'):
+            c4 = '1'
+        elif c4 == 'O':
+            c4 = '0'
+        iso_code = f'{c1}{c2}{c3}{c4}'
+        if not is_valid_iso_size_code(iso_code):
+            continue
         length_char = iso_code[0]
         height_char = iso_code[1]
         length_map = {
@@ -177,6 +213,9 @@ KNOWN_BIC_PREFIXES = {
     'HAMU', 'AXIU', 'ADMU', 'ABCU',
     'TGCU', 'NPCU', 'SIKU', 'TGBU', 'TGCU', 'TCLU', 'TRIU', 'TTNU', 'TGHU', 'TCNU',
     'GQRU', 'GATU', 'GVCU', 'HALU', 'HAEU', 'KMTU', 'SMLU', 'CKLU', 'DHKU', 'WXYZ', 'XYZU',
+    'FFAU', 'HLBU', 'UETU', 'ESDU', 'TSSU', 'DPWU', 'TXGU', 'EGHU', 'CAJU', 'GAOU',
+    'ECMU', 'LMCU', 'MXCU', 'SEKU', 'CAXU', 'CRXU', 'GLDU', 'CICU', 'SKHU', 'MHUU',
+    'FYCU', 'BAXU', 'FTAU', 'PIDU', 'EXFU', 'TLHU', 'FLNU', 'WHLU', 'DRYU', 'FSCU',
 }
 
 PREFIX_LETTER_CONFUSIONS = {
@@ -369,7 +408,7 @@ OSD_WATERMARK_PATTERN = re.compile(
     re.IGNORECASE
 )
 OSD_TIMESTAMP_PATTERN = re.compile(
-    r'\b\d{2}[-./]\d{2}[-./]\d{4}(?:\s+\d{2}[:.]\d{2}[:.]\d{2})?\b|\b\d{2}[:.]\d{2}[:.]\d{2}\b'
+    r'\b\d{2}[-./]\d{2}[-./]\d{4}(?:\s*\d{2}[:.]?\d{2}[:.]?\d{2})?\b|\b\d{2}[:.]\d{2}[:.]\d{2}\b'
 )
 
 
@@ -380,13 +419,13 @@ def sanitize_ocr_text(text: str) -> str:
     has_watermark = bool(
         OSD_WATERMARK_PATTERN.search(text) or
         OSD_TIMESTAMP_PATTERN.search(text) or
-        re.search(r'\b(?:1[0-9]|2[0-9]|3[01])(?:0[1-9]|1[0-2])202\d{7,10}\b', text)
+        re.search(r'\b(?:0[1-9]|1[0-9]|2[0-9]|3[01])(?:0[1-9]|1[0-2])202\d{7,10}\b', text)
     )
     if not has_watermark:
         return text
     cleaned = OSD_WATERMARK_PATTERN.sub(' ', text)
     cleaned = OSD_TIMESTAMP_PATTERN.sub(' ', cleaned)
-    cleaned = re.sub(r'\b(?:1[0-9]|2[0-9]|3[01])(?:0[1-9]|1[0-2])202\d{7,10}\b', ' ', cleaned)
+    cleaned = re.sub(r'\b(?:0[1-9]|1[0-9]|2[0-9]|3[01])(?:0[1-9]|1[0-2])202\d{7,10}\b', ' ', cleaned)
     return cleaned.strip()
 
 
@@ -395,40 +434,63 @@ def resolve_split_door_digits(raw_text: str) -> str | None:
     Recover ISO 6346 container numbers where the 6 serial digits and check digit
     are separated or permuted by vertical container door locking rods or line wraps
     (e.g., 'HALU 908\\n5683' -> 'HALU5683908').
-    Only returns a candidate that strictly satisfies ISO 6346 Modulo-11 check digit verification.
+    Strictly scopes search to the prefix's own line (+ at most 1 adjacent line) and
+    refuses to brute-force stitch distant date/weight numbers (e.g. MAX GROSS 32500 kg).
     """
     if not raw_text:
         return None
-    prefixes = re.findall(r'\b([A-Z]{3}[UJZ])\b', raw_text.upper())
-    if not prefixes:
+    raw_text = sanitize_ocr_text(raw_text)
+    if not raw_text:
         return None
 
-    # Prioritize registered BIC prefixes
-    sorted_prefixes = sorted(set(prefixes), key=lambda p: (p in KNOWN_BIC_PREFIXES), reverse=True)
+    # Standard container door weight/tare markings that must NEVER be stitched into container IDs
+    WEIGHT_NUMBERS = {'30480', '32500', '24000', '28800', '67200', '71650', '52910', '34000', '26480'}
 
-    # Exclude standard 4-character ISO size codes (e.g. 45G1, 22G1) from digit chunks
-    cleaned = re.sub(r'\b[1-4LMN][0-9][GVRHBUTP][0-9A-Z]\b', ' ', raw_text.upper())
-    digit_blocks = [m.group(1) for m in re.finditer(r'\b([0-9]{1,6})\b', cleaned)]
-    if len(digit_blocks) < 2:
+    lines = [ln.strip().upper() for ln in raw_text.splitlines() if ln.strip()]
+    if not lines:
         return None
 
-    for pref in sorted_prefixes:
-        # 2 digit blocks summing to 7 digits (e.g. 4 + 3 or 3 + 4)
-        for i in range(len(digit_blocks)):
-            for j in range(len(digit_blocks)):
-                if i != j and len(digit_blocks[i]) + len(digit_blocks[j]) == 7:
-                    cand = pref + digit_blocks[i] + digit_blocks[j]
-                    if is_valid_iso_6346(cand):
-                        return cand
+    for idx, line in enumerate(lines):
+        prefixes = re.findall(r'\b([A-Z]{3}[UJZ])\b', line)
+        if not prefixes:
+            continue
+        sorted_prefixes = sorted(set(prefixes), key=lambda p: (p in KNOWN_BIC_PREFIXES), reverse=True)
 
-        # 3 digit blocks summing to 7 digits (e.g. 4 digits + 2 digits + 1 check digit)
-        for i in range(len(digit_blocks)):
-            for j in range(len(digit_blocks)):
-                for k in range(len(digit_blocks)):
-                    if len({i, j, k}) == 3 and len(digit_blocks[i]) + len(digit_blocks[j]) + len(digit_blocks[k]) == 7:
-                        cand = pref + digit_blocks[i] + digit_blocks[j] + digit_blocks[k]
+        # Only look at the prefix's own line + the immediately following line (if it's not a weight/spec line)
+        local_lines = [line]
+        if idx + 1 < len(lines):
+            nxt = lines[idx + 1]
+            if not re.search(r'\b(?:MAX|GROSS|TARE|NET|PAYLOAD|CAP|KG|LBS|CU\.?M|LIMIT)\b', nxt):
+                local_lines.append(nxt)
+        local_text = ' '.join(local_lines)
+
+        # Exclude standard 4-character ISO size codes (e.g. 45G1, 22G1) from digit chunks
+        cleaned = re.sub(r'\b[1-4LMN][0-9][GVRHBUTP][0-9A-Z]\b', ' ', local_text)
+        digit_blocks = [
+            m.group(1) for m in re.finditer(r'\b([0-9]{1,6})\b', cleaned)
+            if m.group(1) not in WEIGHT_NUMBERS
+        ]
+        # Guard against combinatorial false positives: a real split door number has 2-4 local digit blocks
+        if len(digit_blocks) < 2 or len(digit_blocks) > 4:
+            continue
+
+        for pref in sorted_prefixes:
+            # 2 digit blocks summing to 7 digits (e.g. 4 + 3 or 3 + 4)
+            for i in range(len(digit_blocks)):
+                for j in range(len(digit_blocks)):
+                    if i != j and len(digit_blocks[i]) + len(digit_blocks[j]) == 7:
+                        cand = pref + digit_blocks[i] + digit_blocks[j]
                         if is_valid_iso_6346(cand):
                             return cand
+
+            # 3 digit blocks summing to 7 digits (e.g. 4 digits + 2 digits + 1 check digit)
+            for i in range(len(digit_blocks)):
+                for j in range(len(digit_blocks)):
+                    for k in range(len(digit_blocks)):
+                        if len({i, j, k}) == 3 and len(digit_blocks[i]) + len(digit_blocks[j]) + len(digit_blocks[k]) == 7:
+                            cand = pref + digit_blocks[i] + digit_blocks[j] + digit_blocks[k]
+                            if is_valid_iso_6346(cand):
+                                return cand
 
     return None
 

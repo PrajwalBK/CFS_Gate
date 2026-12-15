@@ -142,7 +142,7 @@ class ViewOccupancy:
                 state.clear_since = state.clear_since or now
                 clear_timeout = getattr(self.settings, 'gate_clear_seconds', 2.0)
                 if state.stationary:
-                    clear_timeout = max(clear_timeout, 8.0)
+                    clear_timeout = max(clear_timeout, 2.0)
                 if (now - state.clear_since).total_seconds() >= clear_timeout:
                     self.current = None
                 return None
@@ -169,7 +169,7 @@ class ViewOccupancy:
                 # Different container or no IoU match: keep tracking existing without stealing
                 clear_timeout = getattr(self.settings, 'gate_clear_seconds', 2.0)
                 if state.stationary:
-                    clear_timeout = max(clear_timeout, 8.0)
+                    clear_timeout = max(clear_timeout, 2.0)
                 if (now - state.last_measured).total_seconds() >= clear_timeout:
                     self.current = None
                 return None

@@ -20,16 +20,21 @@ class PassageOutbox:
         self.path = Path(root) / 'passage-outbox.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
-            db.execute('''CREATE TABLE IF NOT EXISTS passages (
-                event_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
-                error TEXT)''')
+            pass
+
+    def _ensure_schema(self, db):
+        db.execute('''CREATE TABLE IF NOT EXISTS passages (
+            event_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+            error TEXT)''')
 
     @contextmanager
     def connection(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA synchronous=FULL')
+        self._ensure_schema(db)
         try:
             with db:
                 yield db
@@ -123,5 +128,9 @@ class PassageOutbox:
             db.execute('DELETE FROM passages WHERE event_id=?', (event_id,))
 
     def pending(self):
-        with self.connection() as db:
-            return db.execute('SELECT COUNT(*) FROM passages').fetchone()[0]
+        try:
+            with self.connection() as db:
+                row = db.execute('SELECT COUNT(*) FROM passages').fetchone()
+                return row[0] if row else 0
+        except Exception:
+            return 0

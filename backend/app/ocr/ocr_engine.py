@@ -19,14 +19,24 @@ class OCREngine(Protocol):
 
 def _paddle_text(payload: dict) -> tuple[str, float]:
     """Put Paddle's independently detected text boxes back into readable rows."""
+    import re
     result = (payload or {}).get('res', payload or {})
     texts, scores, boxes = result.get('rec_texts') or [], result.get('rec_scores') or [], result.get('rec_boxes') or []
     rows: list[list[tuple[float, str, float, float]]] = []
     for index, text in enumerate(texts):
-        value = str(text or '').strip()
-        if not value:
-            continue
         score = float(scores[index]) if index < len(scores) else 0.0
+        # Drop ultra-low-confidence background/corrugation noise boxes so they never pollute text
+        # or drag down the average confidence of real container numbers!
+        if score < 0.25:
+            continue
+        raw_val = str(text or '')
+        # Suppress CJK hallucinations: shipping containers and ISO codes strictly use Latin alphanumeric characters.
+        # Strip CJK characters while strictly preserving all Latin alphanumeric characters, container numbers, and ISO codes.
+        raw_val = re.sub(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', ' ', raw_val)
+        value = re.sub(r'[^\x20-\x7E]', ' ', raw_val)
+        value = re.sub(r'\s+', ' ', value).strip()
+        if not value or not re.search(r'[A-Za-z0-9]', value):
+            continue
         box = boxes[index] if index < len(boxes) else [index * 100, index * 24, 0, 0]
         x = float(box[0]) if len(box) else float(index * 100)
         y = (float(box[1]) + float(box[3])) / 2 if len(box) >= 4 else float(index * 24)
@@ -35,12 +45,17 @@ def _paddle_text(payload: dict) -> tuple[str, float]:
             rows.append([(y, value, score, x)])
         else:
             row.append((y, value, score, x))
-    lines, values = [], []
+    lines, values, id_values = [], [], []
     for row in sorted(rows, key=lambda candidate: candidate[0][0]):
         ordered = sorted(row, key=lambda item: item[3])
-        lines.append(' '.join(item[1] for item in ordered))
-        values.extend(item[2] for item in ordered)
-    return '\n'.join(lines), (sum(values) / len(values) if values else 0.0)
+        row_text = ' '.join(item[1] for item in ordered)
+        lines.append(row_text)
+        row_scores = [item[2] for item in ordered]
+        values.extend(row_scores)
+        if re.search(r'[A-Z]{3}[UJZ]|[0-9]{6,7}', row_text.upper()):
+            id_values.extend(row_scores)
+    final_scores = id_values if id_values else values
+    return '\n'.join(lines), (sum(final_scores) / len(final_scores) if final_scores else 0.0)
 
 
 def _paddle_worker(requests, responses, use_gpu: bool, detection_model: str, recognition_model: str):
@@ -51,16 +66,36 @@ def _paddle_worker(requests, responses, use_gpu: bool, detection_model: str, rec
     the live PyTorch detector.
     """
     try:
-        import site
+        import site, ctypes
+        sys.modules['modelscope'] = types.ModuleType('modelscope')
         for package_dir in site.getsitepackages():
-            dll_dir = os.path.join(package_dir, 'nvidia', 'cu13', 'bin', 'x86_64')
-            if os.path.isdir(dll_dir):
-                os.add_dll_directory(dll_dir)
-                os.environ['PATH'] = dll_dir + os.pathsep + os.environ.get('PATH', '')
+            nvidia_dir = os.path.join(package_dir, 'nvidia')
+            if os.path.isdir(nvidia_dir):
+                for sub in os.listdir(nvidia_dir):
+                    bin_dir = os.path.join(nvidia_dir, sub, 'bin')
+                    if os.path.isdir(bin_dir):
+                        try:
+                            os.add_dll_directory(bin_dir)
+                        except Exception:
+                            pass
+                        os.environ['PATH'] = bin_dir + os.pathsep + os.environ.get('PATH', '')
+                for sub, dll in [
+                    ('cuda_runtime', 'cudart64_12.dll'),
+                    ('cublas', 'cublasLt64_12.dll'),
+                    ('cublas', 'cublas64_12.dll'),
+                    ('cudnn', 'cudnn_ops64_9.dll'),
+                    ('cudnn', 'cudnn_cnn64_9.dll'),
+                    ('cudnn', 'cudnn64_9.dll'),
+                ]:
+                    full = os.path.join(nvidia_dir, sub, 'bin', dll)
+                    if os.path.isfile(full):
+                        try:
+                            ctypes.CDLL(full)
+                        except Exception:
+                            pass
         import paddle
         # PaddleX imports ModelScope only to discover optional remote model
         # sources. Loading its PyTorch helpers would reintroduce the DLL clash.
-        sys.modules['modelscope'] = types.ModuleType('modelscope')
         os.environ['PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'] = 'True'
         os.environ['PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT'] = 'False'
         os.environ['FLAGS_use_mkldnn'] = '0'
@@ -76,13 +111,35 @@ def _paddle_worker(requests, responses, use_gpu: bool, detection_model: str, rec
             paddle.set_flags({'FLAGS_use_mkldnn': False})
         except Exception:
             pass
+        rec_kwargs = {}
+        rec_dir = ''
+        if recognition_model:
+            cand_abs = os.path.abspath(recognition_model)
+            cand_backend = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', recognition_model))
+            if os.path.isdir(cand_abs):
+                rec_dir = cand_abs
+            elif os.path.isdir(cand_backend):
+                rec_dir = cand_backend
+        if rec_dir:
+            rec_kwargs['text_recognition_model_name'] = 'en_PP-OCRv4_mobile_rec'
+            rec_kwargs['text_recognition_model_dir'] = rec_dir
+        else:
+            rec_kwargs['text_recognition_model_name'] = recognition_model
+
         engine = PaddleOCR(
             text_detection_model_name=detection_model,
-            text_recognition_model_name=recognition_model,
+            **rec_kwargs,
             use_doc_orientation_classify=False,
             use_doc_unwarping=False,
             use_textline_orientation=False,
         )
+        # Warm up engine on GPU so CUDA kernels compile before taking live traffic
+        try:
+            import numpy as np
+            _warmup_img = np.full((64, 192, 3), 255, dtype=np.uint8)
+            list(engine.predict(_warmup_img))
+        except Exception:
+            pass
         responses.put(('ready', True, device))
     except BaseException as exc:
         responses.put(('ready', False, f'{type(exc).__name__}: {exc}'))
@@ -94,14 +151,18 @@ def _paddle_worker(requests, responses, use_gpu: bool, detection_model: str, rec
                 return
             request_id, image = request
             try:
-                # Upscale tiny crops with bicubic interpolation so PaddleOCR does not crash and small characters remain sharp
+                # Upscale and pad small crops so Paddle's detector has sufficient margins
                 if hasattr(image, 'shape') and len(image.shape) >= 2:
                     h, w = image.shape[:2]
-                    if min(h, w) < 32:
-                        import cv2
-                        scale = 36.0 / max(1, min(h, w))
-                        new_w = max(36, int(w * scale))
-                        new_h = max(36, int(h * scale))
+                    import cv2
+                    pad_y = max(12, int(h * 0.15))
+                    pad_x = max(16, int(w * 0.15))
+                    image = cv2.copyMakeBorder(image, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE)
+                    h, w = image.shape[:2]
+                    if h < 64 and h > 0:
+                        scale = max(1.5, 64.0 / float(h))
+                        new_w = max(48, int(w * scale))
+                        new_h = max(48, int(h * scale))
                         image = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
                 output = list(engine.predict(image))
                 payload = output[0].json if output else {}
@@ -186,10 +247,10 @@ class PaddleOCREngine:
         )
         self._process.start()
         try:
-            kind, ready, detail = self._responses.get(timeout=90)
+            kind, ready, detail = self._responses.get(timeout=120)
         except queue_module.Empty as exc:
             self.close()
-            raise RuntimeError('PaddleOCR GPU worker did not start within 90 seconds') from exc
+            raise RuntimeError('PaddleOCR GPU worker did not start within 120 seconds') from exc
         if kind != 'ready' or not ready:
             self.close()
             raise RuntimeError(f'PaddleOCR GPU worker failed: {detail}')
@@ -227,8 +288,8 @@ class PaddleOCREngine:
                 log.warning('paddle_ocr_timeout_or_busy')
                 return OCRRead('', 0.0)
 
-            # 2. Wait up to 20 seconds for response matching this request_id
-            deadline = time.monotonic() + 20.0
+            # 2. Wait up to 30 seconds for response matching this request_id
+            deadline = time.monotonic() + 30.0
             while True:
                 remaining = max(0.05, deadline - time.monotonic())
                 try:
@@ -636,26 +697,132 @@ class OlmOCREngine:
         return self.read(image, target='iso')
 
 
+class YoloCharOCREngine:
+    """Custom 36-class (0-9, A-Z) YOLOv8 character-level container OCR engine."""
+
+    def __init__(self, settings, model_path: str | None = None):
+        self.settings = settings
+        self._lock = threading.Lock()
+        default_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', '..', 'models', 'ocr_chars.pt')
+        )
+        self.model_path = model_path or getattr(settings, 'yolo_ocr_model_path', None) or default_path
+        if not os.path.isfile(self.model_path):
+            raise FileNotFoundError(f'YOLOv8 OCR model not found: {self.model_path}')
+        from ultralytics import YOLO
+        self.model = YOLO(str(self.model_path), task='detect')
+        self.device = 0 if str(getattr(settings, 'model_device', 'gpu')).lower() == 'gpu' else getattr(settings, 'model_device', 'cpu')
+
+    def read(self, image) -> OCRRead:
+        if image is None or getattr(image, 'size', 0) == 0:
+            return OCRRead('', 0.0)
+        try:
+            with self._lock:
+                results = self.model.predict(
+                    source=image,
+                    conf=0.25,
+                    iou=0.45,
+                    imgsz=640,
+                    device=self.device,
+                    verbose=False,
+                )
+            if not results or results[0].boxes is None or len(results[0].boxes) == 0:
+                return OCRRead('', 0.0)
+
+            res = results[0]
+            chars = []
+            for box in res.boxes:
+                cls_idx = int(box.cls.item())
+                label = str(res.names[cls_idx]).upper()
+                conf = float(box.conf.item())
+                x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+                cx = (x1 + x2) / 2.0
+                cy = (y1 + y2) / 2.0
+                bw = max(1.0, x2 - x1)
+                bh = max(1.0, y2 - y1)
+                chars.append((label, conf, cx, cy, bw, bh))
+
+            if not chars:
+                return OCRRead('', 0.0)
+
+            # Deduplicate overlapping predictions for the same character slot (keep highest confidence)
+            chars.sort(key=lambda item: item[1], reverse=True)
+            kept = []
+            for cand in chars:
+                if not any(
+                    abs(cand[2] - ex[2]) < min(cand[4], ex[4]) * 0.45
+                    and abs(cand[3] - ex[3]) < min(cand[5], ex[5]) * 0.45
+                    for ex in kept
+                ):
+                    kept.append(cand)
+
+            h, w = image.shape[:2]
+            is_vertical = (h > w * 1.4)
+            if is_vertical:
+                kept.sort(key=lambda item: item[3])
+                text = ''.join(item[0] for item in kept)
+            else:
+                # Group into horizontal rows (supports 1-line and 2-line stacked markings)
+                avg_h = sum(item[5] for item in kept) / len(kept)
+                row_tol = max(10.0, avg_h * 0.65)
+                rows: list[list[tuple]] = []
+                for item in sorted(kept, key=lambda it: it[3]):
+                    row = next((r for r in rows if abs(r[0][3] - item[3]) <= row_tol), None)
+                    if row is None:
+                        rows.append([item])
+                    else:
+                        row.append(item)
+                lines = []
+                for row in sorted(rows, key=lambda r: sum(it[3] for it in r) / len(r)):
+                    row.sort(key=lambda it: it[2])
+                    lines.append(''.join(it[0] for it in row))
+                text = ' '.join(lines)
+
+            avg_conf = sum(item[1] for item in kept) / len(kept)
+            return OCRRead(text, float(avg_conf))
+        except Exception as exc:
+            log.warning('yolo_char_ocr_error', extra={'error': str(exc)})
+            return OCRRead('', 0.0)
+
+    def read_iso(self, image) -> OCRRead:
+        return self.read(image)
+
+
 def create_ocr_engine(settings) -> OCREngine:
     engine_type = getattr(settings, 'ocr_engine', 'easyocr').lower()
+    fallback_engine = getattr(settings, 'ocr_fallback_engine', 'olmocr').lower()
+
+    def _build_fallback():
+        if fallback_engine in ('yolo_char', 'yolo_ocr', 'yolo'):
+            return YoloCharOCREngine(settings)
+        if fallback_engine in ('paddleocr', 'paddle', 'ppocr'):
+            return PaddleOCREngine(settings)
+        if fallback_engine in ('easyocr', 'easy'):
+            return EasyOCREngine(settings)
+        if fallback_engine in ('olmocr', 'qwen2_vl', 'qwen2vl', 'qwen'):
+            return OlmOCREngine(settings)
+        return None
+
+    if engine_type in ('yolo_char', 'yolo_ocr', 'yolo'):
+        primary = YoloCharOCREngine(settings)
+        if fallback_engine and fallback_engine not in ('none', 'off', 'disabled', ''):
+            return FallbackOCREngine(primary, _build_fallback)
+        return primary
+
     if engine_type in ('paddleocr', 'paddle', 'ppocr'):
-        fallback_engine = getattr(settings, 'ocr_fallback_engine', 'olmocr').lower()
         try:
             primary = PaddleOCREngine(settings)
-            if fallback_engine in ('olmocr', 'qwen2_vl', 'qwen2vl', 'qwen'):
-                return FallbackOCREngine(primary, lambda: OlmOCREngine(settings))
-            if fallback_engine == 'easyocr':
-                return FallbackOCREngine(primary, lambda: EasyOCREngine(settings))
+            if fallback_engine in ('yolo_char', 'yolo_ocr', 'yolo', 'olmocr', 'qwen2_vl', 'qwen2vl', 'qwen', 'easyocr', 'easy'):
+                return FallbackOCREngine(primary, _build_fallback)
             return primary
         except Exception as exc:
             # Initialization failures must honor the configured fallback too.
             # A disabled fallback must not silently initialize another model.
             log.warning('paddle_ocr_unavailable',
                         extra={'reason': str(exc), 'fallback': fallback_engine}, exc_info=False)
-            if fallback_engine == 'easyocr':
-                return EasyOCREngine(settings)
-            if fallback_engine in ('olmocr', 'qwen2_vl', 'qwen2vl', 'qwen'):
-                return OlmOCREngine(settings)
+            fb = _build_fallback()
+            if fb is not None:
+                return fb
             raise
     if engine_type in ('olmocr', 'qwen2_vl', 'qwen2vl', 'qwen'):
         return OlmOCREngine(settings)

@@ -452,6 +452,80 @@ def test_post_gate_event_blocked_when_zero_evidence_images(mock_settings):
         assert not mock_post.called
         mock_repo.mark_cloud_delivery.assert_called_with(
             'evt-no-images',
-            'BLOCKED',
-            'Missing evidence proof images (at least 1 required for cloud POST)'
+            'PENDING',
+            'Waiting for evidence proof images before cloud POST'
         )
+
+
+def _make_jwt(exp_ts: float) -> str:
+    import base64
+    import json
+    hdr = base64.urlsafe_b64encode(json.dumps({'alg': 'HS256'}).encode()).decode().rstrip('=')
+    body = base64.urlsafe_b64encode(json.dumps({'exp': exp_ts}).encode()).decode().rstrip('=')
+    return f'{hdr}.{body}.sig'
+
+
+def test_prosper_session_auto_refreshes_and_retries_on_401(mock_settings):
+    """When POST returns 401 (expired token), auto-refresh token and immediately retry POST."""
+    cfg = mock_settings.model_copy(update={'prosper_bearer_token': None, 'prosper_api_key': None})
+    session = ProsperSession(cfg)
+    session._token = 'stale-token'
+    session._token_expires_at = time.monotonic() + 300
+    # Simulate that a login happened recently (old cooldown bug would have blocked refresh)
+    session._last_auth_attempt = time.monotonic()
+
+    resp_401 = MagicMock(status_code=401, text='Token expired', content=b'Token expired')
+    resp_401.json.side_effect = ValueError('not json')
+    resp_login = MagicMock(status_code=200, text='ok', content=b'{"accessToken": "fresh-token", "expiresIn": 900}')
+    resp_login.json.return_value = {'accessToken': 'fresh-token', 'expiresIn': 900}
+    resp_200 = MagicMock(status_code=200, text='{"eventId": "evt-ok"}', content=b'{"eventId": "evt-ok"}')
+    resp_200.json.return_value = {'eventId': 'evt-ok'}
+
+    with patch.object(session.session, 'post', side_effect=[resp_401, resp_login, resp_200]) as mock_post:
+        result = session.post_gate_event({'id': 'ev-1', 'Containers': []})
+        assert result == {'eventId': 'evt-ok'}
+        assert session._token == 'fresh-token'
+        assert mock_post.call_count == 3
+        # Verify the retry used the fresh token
+        retry_headers = mock_post.call_args_list[2].kwargs['headers']
+        assert retry_headers['Authorization'] == 'Bearer fresh-token'
+
+
+def test_prosper_session_put_images_auto_refreshes_on_401(mock_settings):
+    """When PUT /images returns 401, auto-refresh token and immediately retry PUT."""
+    cfg = mock_settings.model_copy(update={'prosper_bearer_token': None, 'prosper_api_key': None})
+    session = ProsperSession(cfg)
+    session._token = 'stale-token'
+    session._token_expires_at = time.monotonic() + 300
+
+    resp_401 = MagicMock(status_code=401, text='Unauthorized', content=b'Unauthorized')
+    resp_login = MagicMock(status_code=200, text='ok', content=b'{"accessToken": "fresh-put-token", "expiresIn": 900}')
+    resp_login.json.return_value = {'accessToken': 'fresh-put-token', 'expiresIn': 900}
+    resp_200 = MagicMock(status_code=200, text='{"updated": true}', content=b'{"updated": true}')
+    resp_200.json.return_value = {'updated': True}
+
+    with patch.object(session.session, 'put', side_effect=[resp_401, resp_200]) as mock_put, \
+         patch.object(session.session, 'post', return_value=resp_login):
+        result = session.put_gate_event_images('cloud-evt-1', {'Images': []})
+        assert result == {'updated': True}
+        assert mock_put.call_count == 2
+        retry_headers = mock_put.call_args_list[1].kwargs['headers']
+        assert retry_headers['Authorization'] == 'Bearer fresh-put-token'
+
+
+def test_prosper_session_proactively_refreshes_expired_static_jwt(mock_settings):
+    """If configured static bearer token is an expired JWT, switch to dynamic login automatically."""
+    expired_jwt = _make_jwt(time.time() - 120)
+    fresh_jwt = _make_jwt(time.time() + 900)
+    cfg = mock_settings.model_copy(update={'prosper_bearer_token': SecretStr(expired_jwt)})
+    session = ProsperSession(cfg)
+
+    resp_login = MagicMock(status_code=200, text='ok', content=b'ok')
+    resp_login.json.return_value = {'accessToken': fresh_jwt, 'expiresIn': 900}
+
+    with patch.object(session.session, 'post', return_value=resp_login) as mock_post:
+        headers = session.get_auth_headers()
+        assert headers['Authorization'] == f'Bearer {fresh_jwt}'
+        assert mock_post.called
+        assert session._force_dynamic_auth is True
+

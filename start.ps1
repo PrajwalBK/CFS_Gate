@@ -23,6 +23,20 @@ if (-not (Test-Path -LiteralPath $snapshotsRoot)) {
     } catch {}
 }
 
+# Check if CCTV cameras subnet is reachable on Ethernet
+try {
+    $ethIps = (Get-NetIPAddress -InterfaceAlias "Ethernet" -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress
+    if ($ethIps -and -not ($ethIps -like "192.168.1.*")) {
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Yellow
+        Write-Host " [CCTV NETWORK WARNING] Ethernet IP is $ethIps (requires 192.168.1.x) " -ForegroundColor Yellow
+        Write-Host " Cameras cannot stream until a static IP is configured on Ethernet.  " -ForegroundColor Yellow
+        Write-Host " Double-click 'Configure_Cameras_Network.bat' on your Desktop to fix! " -ForegroundColor Cyan
+        Write-Host "======================================================================" -ForegroundColor Yellow
+        Write-Host ""
+    }
+} catch {}
+
 $evidenceRoot = Join-Path $launcherRoot 'evidence'
 $backendEvidence = Join-Path $backendRoot 'evidence'
 if (-not (Test-Path -LiteralPath $backendEvidence)) {

@@ -16,6 +16,13 @@ class SnapshotManager:
         self.evidence_manager = EvidenceFolderManager(root=ev_root, legacy_root=self.root)
 
     def path(self, relative):
+        try:
+            p_raw = Path(relative)
+            if p_raw.is_file():
+                return p_raw.resolve()
+        except Exception:
+            pass
+
         rel_str = str(relative).replace('\\', '/')
         if rel_str.startswith('/'):
             rel_str = rel_str.lstrip('/')
@@ -76,9 +83,13 @@ class SnapshotManager:
             prov_dets = prov.get('container_detections') or []
             detections = [d for d in all_dets if d.get('camera_id') == camera] or prov_dets
             if not detections:
-                # If this frame was saved in the event evidence/snapshot folder during container transit,
-                # accept it for multi-camera proof if whole-frame image dimensions and quality are valid.
-                if snapshot.get('id', '').startswith('disk_') or 'frame' in str(snapshot.get('image_path', '')) or (w >= 320 and h >= 240):
+                # If this frame was saved as an authoritative camera snapshot for this event,
+                # accept it only if explicitly designated as a best frame or primary capture.
+                # Never accept arbitrary empty road or noise frames.
+                snap_id = str(snapshot.get('id') or '')
+                snap_path = str(snapshot.get('image_path') or '').replace('\\', '/')
+                is_explicit_best = bool('best_' in snap_path or snap_id.startswith('best_') or snap_id == str(event_record.get('primary_snapshot_id') or ''))
+                if is_explicit_best:
                     return True, 0.1
                 return False, 0.0
 
@@ -429,3 +440,35 @@ class SnapshotManager:
                 path.parent.rmdir()
             except OSError:
                 pass
+
+    def delete_event_evidence(self, event_id: str, extra_image_paths: list[str] | None = None) -> list[str]:
+        """
+        Permanently delete all files, images, evidence folders, and links associated with an event.
+        Returns list of all deleted file/folder paths.
+        """
+        deleted: list[str] = []
+        if extra_image_paths:
+            for p in extra_image_paths:
+                if not p:
+                    continue
+                try:
+                    resolved = self.path(p)
+                    if resolved.is_file():
+                        resolved.unlink(missing_ok=True)
+                        deleted.append(str(resolved))
+                except Exception:
+                    pass
+
+        # Also remove the legacy/direct snapshot folder (<root>/<event_id>) if present
+        try:
+            event_snap_dir = self.root / str(event_id)
+            if event_snap_dir.is_dir():
+                import shutil
+                shutil.rmtree(event_snap_dir, ignore_errors=True)
+                deleted.append(str(event_snap_dir))
+        except Exception:
+            pass
+
+        folders_deleted = self.evidence_manager.delete_event_folder(event_id)
+        deleted.extend(str(f) for f in folders_deleted)
+        return deleted

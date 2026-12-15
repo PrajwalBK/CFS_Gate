@@ -181,6 +181,27 @@ def test_queued_jobs_after_confirmation_skip_ocr(settings, repository, snapshots
     assert repository.events()['total'] == 1
 
 
+def test_long_stationary_dwell_same_session_creates_single_event(repository, snapshots, make_job):
+    """Scenario: Container dwells stationary in the lane for 350 seconds (like MRKU3059120).
+    Because the dwell session never cleared, all repeated reads must fuse into 1 event.
+    """
+    from tests.test_events_database import observation
+    first = make_job(origin='dwell:camera-1:session_abc:track_1')
+    first_obs = observation(first, text='MRKU3059120')
+    ev1, created1 = repository.save_observation(first_obs, snapshots, dedup_seconds=35.0,
+                                               same_container_window_seconds=2700.0)
+    assert created1 is True
+
+    later = make_job(origin='dwell:camera-1:session_abc:track_10',
+                     timestamp=first.frame.timestamp + timedelta(seconds=350))
+    later_obs = observation(later, text='MRKU3059120')
+    ev2, created2 = repository.save_observation(later_obs, snapshots, dedup_seconds=35.0,
+                                               same_container_window_seconds=2700.0)
+    assert created2 is False
+    assert ev1 == ev2
+    assert repository.events()['total'] == 1
+
+
 def test_container_number_alone_triggers_occupancy(settings, camera):
     """Ensure that detecting container_number alone (without outer container class) successfully triggers occupancy."""
     view = ViewOccupancy(settings)

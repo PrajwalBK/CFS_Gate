@@ -8,9 +8,10 @@ class OpenCVStream:
         # Suppress native decoder logs that can include credential-bearing URLs.
         os.environ.setdefault('OPENCV_FFMPEG_LOGLEVEL', '-8')
         os.environ.setdefault('OPENCV_LOG_LEVEL', 'SILENT')
-        # Low-latency real-time RTSP capture options: disable internal buffering, enforce TCP, and minimize delay
+        # Low-latency resilient RTSP capture options: enforce TCP, 1MB socket buffer for 6-cam bursts,
+        # 5s socket timeout so brief switch hiccups survive without instant disconnect.
         os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = (
-            'rtsp_transport;tcp|fflags;nobuffer|max_delay;500000|flags;low_delay'
+            'rtsp_transport;tcp|stimeout;5000000|buffer_size;1024000|fflags;nobuffer|max_delay;500000|flags;low_delay'
         )
         import cv2
         if hasattr(cv2, 'setLogLevel'):
@@ -19,15 +20,21 @@ class OpenCVStream:
         if source_type == 'rtsp':
             if not source.lower().startswith(('rtsp://', 'rtsps://')):
                 raise ValueError('Configured camera source is not RTSP')
-            self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, [
+            params = [
                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, settings.open_timeout_ms,
                 cv2.CAP_PROP_READ_TIMEOUT_MSEC, settings.read_timeout_ms,
-            ])
+            ]
+            if hasattr(cv2, 'CAP_PROP_HW_ACCELERATION') and hasattr(cv2, 'VIDEO_ACCELERATION_ANY'):
+                params.extend([cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
+            self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         else:
             if not Path(source).is_file():
                 raise FileNotFoundError('Configured replay file is unavailable')
-            self.cap = cv2.VideoCapture(source)
+            params = []
+            if hasattr(cv2, 'CAP_PROP_HW_ACCELERATION') and hasattr(cv2, 'VIDEO_ACCELERATION_ANY'):
+                params.extend([cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
+            self.cap = cv2.VideoCapture(source, cv2.CAP_ANY, params) if params else cv2.VideoCapture(source)
         if not self.cap.isOpened():
             self.cap.release()
             raise ConnectionError('Capture unavailable')

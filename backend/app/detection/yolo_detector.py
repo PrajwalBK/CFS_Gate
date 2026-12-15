@@ -87,9 +87,9 @@ class YoloDetector:
                 #    by the camera boundary and will naturally have a narrow aspect ratio.
                 is_boundary_clipped = (x1 <= 5.0 or y1 <= 5.0 or x2 >= (width - 5.0) or y2 >= (height - 5.0))
                 if name == 'container':
-                    if w < 45.0 or h < 35.0 or (w * h) < 1800.0:
+                    if w < 35.0 or h < 25.0 or (w * h) < 1200.0:
                         continue
-                    if not is_boundary_clipped and (w / max(h, 1.0)) < 0.50:
+                    if not is_boundary_clipped and (w / max(h, 1.0)) < 0.20:
                         continue
                 elif name == 'container_number':
                     if w < 20.0 or h < 8.0 or (w * h) < 180.0:

@@ -78,3 +78,19 @@ def snapshot(snapshot_id: str, request: Request, proof: bool = False):
         return Response(data, media_type='image/jpeg', headers={'Cache-Control': 'no-cache'})
     media_type = 'image/png' if path.suffix.lower() == '.png' else 'image/jpeg'
     return FileResponse(path, media_type=media_type)
+
+
+@router.get('/gate-events/retention/status')
+def retention_status(request: Request):
+    runtime = getattr(request.app.state, 'runtime', None)
+    if not runtime or not hasattr(runtime, 'retention'):
+        return {'enabled': False, 'message': 'Retention service not initialized'}
+    return runtime.retention.status()
+
+
+@router.post('/gate-events/retention/cleanup')
+def trigger_retention_cleanup(request: Request):
+    runtime = getattr(request.app.state, 'runtime', None)
+    if not runtime or not hasattr(runtime, 'retention'):
+        raise HTTPException(503, 'Retention service not initialized')
+    return runtime.retention.cleanup_expired_events()

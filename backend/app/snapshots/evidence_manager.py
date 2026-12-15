@@ -482,6 +482,14 @@ class EvidenceFolderManager:
         - <event_id>/<file>
         - <file>
         """
+        # 0. Direct match if path exists as-is
+        try:
+            p_raw = Path(relative)
+            if p_raw.is_file():
+                return p_raw.resolve()
+        except Exception:
+            pass
+
         rel_str = str(relative).replace('\\', '/')
         if rel_str.startswith('/'):
             rel_str = rel_str.lstrip('/')
@@ -525,3 +533,56 @@ class EvidenceFolderManager:
         if p.is_relative_to(self.evidence_root):
             return p
         return (self.legacy_root / rel_str).resolve()
+
+    def delete_event_folder(self, event_id: str) -> list[Path]:
+        """
+        Permanently delete all physical evidence folders, files, and legacy links
+        associated with this event_id.
+        Returns list of deleted folder/link paths.
+        """
+        deleted_paths: list[Path] = []
+        clean_id = str(event_id or '').strip()
+        if not clean_id:
+            return deleted_paths
+
+        # Remove from cache
+        self._folder_cache.pop(clean_id, None)
+
+        # 1. Check legacy snapshot folder/junction
+        legacy_link = self.legacy_root / clean_id
+        try:
+            if legacy_link.is_symlink() or legacy_link.exists():
+                try:
+                    if sys.platform == 'win32':
+                        os.unlink(str(legacy_link))
+                    else:
+                        legacy_link.unlink(missing_ok=True)
+                    deleted_paths.append(legacy_link)
+                except Exception:
+                    try:
+                        shutil.rmtree(legacy_link, ignore_errors=True)
+                        deleted_paths.append(legacy_link)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        # 2. Search and delete from GATE_IN and GATE_OUT
+        for gate_type in ('GATE_IN', 'GATE_OUT'):
+            gate_dir = self.evidence_root / gate_type
+            if not gate_dir.is_dir():
+                continue
+            try:
+                for entry in list(gate_dir.iterdir()):
+                    if entry.is_dir() and (entry.name == clean_id or entry.name.startswith(f"{clean_id}_")):
+                        try:
+                            shutil.rmtree(entry, ignore_errors=True)
+                            deleted_paths.append(entry)
+                        except Exception as e:
+                            log.warning("failed_to_delete_evidence_dir", extra={"path": str(entry), "error": str(e)})
+            except Exception:
+                pass
+
+        # 3. Clean up any remaining broken legacy junctions
+        self._prune_broken_links()
+        return deleted_paths

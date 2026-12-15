@@ -92,24 +92,72 @@ class ProsperSession:
         self._force_dynamic_auth: bool = False
         self._lock = threading.Lock()
 
-    def get_auth_headers(self) -> Dict[str, str]:
-        """Return Authorization or API key headers, along with X-Site-Id and X-Client-Id."""
+    @staticmethod
+    def _is_jwt_expired(token: str, leeway_seconds: float = 60.0) -> bool:
+        """Return True if token is a JWT whose exp claim is expired or within leeway."""
+        try:
+            parts = token.split('.')
+            if len(parts) < 2:
+                return False
+            padded = parts[1] + '=' * (-len(parts[1]) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded))
+            exp = claims.get('exp')
+            if exp is not None:
+                return float(exp) <= time.time() + leeway_seconds
+        except Exception:
+            pass
+        return False
+
+    def _invalidate_token(self, *, force_dynamic: bool = True, clear_cooldown: bool = False) -> None:
+        """Clear cached auth token so the next auth lookup fetches a fresh one."""
+        with self._lock:
+            self._token = None
+            self._token_expires_at = 0.0
+            if force_dynamic:
+                self._force_dynamic_auth = True
+            if clear_cooldown:
+                self._last_auth_attempt = 0.0
+
+    def _refresh_auth_after_401(self) -> Dict[str, str]:
+        """Invalidate expired/rejected token and immediately attempt a fresh login."""
+        self._invalidate_token(force_dynamic=True, clear_cooldown=True)
+        return self.get_auth_headers(force_refresh=True)
+
+    def get_auth_headers(self, force_refresh: bool = False) -> Dict[str, str]:
+        """Return Authorization or API key headers, along with X-Site-Id and X-Client-Id.
+
+        Proactively refreshes JWT tokens 60s before expiry. When ``force_refresh=True``
+        (e.g. after an HTTP 401), bypasses cached tokens and cooldown to re-authenticate
+        immediately.
+        """
         headers: Dict[str, str] = {}
-        if self.settings.prosper_bearer_token and not self._force_dynamic_auth:
-            headers['Authorization'] = f'Bearer {self.settings.prosper_bearer_token.get_secret_value()}'
-        elif self.settings.prosper_api_key and not self._force_dynamic_auth:
+        static_bearer = (
+            self.settings.prosper_bearer_token.get_secret_value()
+            if self.settings.prosper_bearer_token
+            else ''
+        )
+        if static_bearer and not self._force_dynamic_auth and not force_refresh:
+            if self._is_jwt_expired(static_bearer, leeway_seconds=60.0):
+                log.info('prosper_static_bearer_expired_switching_to_dynamic_auth')
+                self._force_dynamic_auth = True
+            else:
+                headers['Authorization'] = f'Bearer {static_bearer}'
+
+        if not headers and self.settings.prosper_api_key and not self._force_dynamic_auth and not force_refresh:
             headers['x-api-key'] = self.settings.prosper_api_key.get_secret_value()
-        else:
+
+        if not headers:
             # Auto-login credential flow
             with self._lock:
                 now = time.monotonic()
-                if self._token and now < self._token_expires_at - 30:
+                if not force_refresh and self._token and now < self._token_expires_at:
                     headers['Authorization'] = f'Bearer {self._token}'
-                elif now - self._last_auth_attempt < self._auth_cooldown_seconds:
+                elif not force_refresh and self._last_auth_attempt > 0.0 and (now - self._last_auth_attempt < self._auth_cooldown_seconds):
                     # In cooldown period after a failed login attempt; avoid blocking worker threads
                     pass
                 else:
-                    self._last_auth_attempt = now
+                    self._token = None
+                    self._token_expires_at = 0.0
                     username = getattr(self.settings, 'prosper_username', None) or self.settings.prosper_email or 'abhay@prosperinfotech.com'
                     configured_pw = self.settings.prosper_password.get_secret_value() if self.settings.prosper_password else ''
                     passwords_to_try = [configured_pw] if configured_pw else []
@@ -124,32 +172,39 @@ class ProsperSession:
                         for pw in passwords_to_try:
                             for payload in [{'UserName': username, 'Password': pw}, {'username': username, 'password': pw}]:
                                 try:
-                                    res = self.session.post(l_url, json=payload, timeout=6)
+                                    res = self.session.post(l_url, json=payload, timeout=12)
                                     if res.status_code in (200, 201):
                                         data = res.json()
                                         self._token = data.get('accessToken') or data.get('token')
-                                        expires_in = data.get('expiresIn', 3600)
-                                        self._token_expires_at = time.monotonic() + float(expires_in)
-                                        # Parse JWT claims for site_ids and client_ids if not configured
+                                        expires_in = float(data.get('expiresIn', 900) or 900)
+                                        # Parse real JWT exp claim (Prosper tokens expire in 15 min / 900s) so we
+                                        # proactively refresh 60s before expiry instead of hitting HTTP 401.
                                         try:
                                             parts = self._token.split('.')
                                             if len(parts) >= 2:
                                                 padded = parts[1] + '=' * (-len(parts[1]) % 4)
                                                 claims = json.loads(base64.urlsafe_b64decode(padded))
+                                                if claims.get('exp'):
+                                                    ttl = float(claims['exp']) - time.time()
+                                                    if ttl > 0:
+                                                        expires_in = min(expires_in, ttl) if data.get('expiresIn') else ttl
                                                 if not self.site_id and claims.get('site_ids'):
                                                     self.site_id = str(claims['site_ids'])
                                                 if not self.client_id and claims.get('client_ids'):
                                                     self.client_id = str(claims['client_ids'])
                                         except Exception:
                                             pass
-                                        log.info('prosper_auth_token_refreshed', extra={'username': username})
+                                        self._token_expires_at = time.monotonic() + max(15.0, expires_in - 60.0)
+                                        self._last_auth_attempt = 0.0
+                                        log.info('prosper_auth_token_refreshed', extra={'username': username, 'expires_in_s': round(expires_in, 1)})
                                         break
                                     elif res.status_code == 204:
                                         # FastEndpoints cookie/header token check
                                         tok = res.cookies.get('token') or res.cookies.get('accessToken') or res.headers.get('Authorization')
                                         if tok:
                                             self._token = tok.replace('Bearer ', '')
-                                            self._token_expires_at = time.monotonic() + 3600
+                                            self._token_expires_at = time.monotonic() + 3540.0
+                                            self._last_auth_attempt = 0.0
                                             break
                                 except Exception as e:
                                     log.debug('prosper_auth_login_error', extra={'error': str(e)})
@@ -160,13 +215,15 @@ class ProsperSession:
 
                     if self._token:
                         headers['Authorization'] = f'Bearer {self._token}'
-                    elif res is not None:
-                        if res.status_code == 423:
-                            log.warning('prosper_auth_account_locked: Cloud account %s is temporarily locked on the server (HTTP 423). Please unlock or wait for lockout cooldown.', username)
-                        else:
-                            log.warning('prosper_auth_login_failed', extra={'status_code': res.status_code, 'body': res.text[:200]})
                     else:
-                        log.warning('prosper_auth_login_unreachable: Unable to connect to auth server (%s)', self.auth_url)
+                        self._last_auth_attempt = time.monotonic()
+                        if res is not None:
+                            if res.status_code == 423:
+                                log.warning('prosper_auth_account_locked: Cloud account %s is temporarily locked on the server (HTTP 423). Please unlock or wait for lockout cooldown.', username)
+                            else:
+                                log.warning('prosper_auth_login_failed', extra={'status_code': res.status_code, 'body': res.text[:200]})
+                        else:
+                            log.warning('prosper_auth_login_unreachable: Unable to connect to auth server (%s)', self.auth_url)
 
         if self.site_id:
             headers['X-Site-Id'] = self.site_id
@@ -206,6 +263,11 @@ class ProsperSession:
         }
         try:
             res = self.session.post(s3_url, json=s3_payload, headers={**headers, 'Content-Type': 'application/json'}, timeout=15)
+            if res.status_code == 401:
+                refreshed = self._refresh_auth_after_401()
+                if 'Authorization' in refreshed or 'x-api-key' in refreshed:
+                    headers = refreshed
+                    res = self.session.post(s3_url, json=s3_payload, headers={**headers, 'Content-Type': 'application/json'}, timeout=15)
             if res.status_code in (200, 201):
                 data = res.json() if res.content else {}
                 nested = data.get('data') if isinstance(data.get('data'), dict) else {}
@@ -222,6 +284,12 @@ class ProsperSession:
         files = {'file': ('evidence.jpg', io.BytesIO(image_data), 'image/jpeg')}
         try:
             res = self.session.post(url, files=files, headers=headers, timeout=15)
+            if res.status_code == 401:
+                refreshed = self._refresh_auth_after_401()
+                if 'Authorization' in refreshed or 'x-api-key' in refreshed:
+                    headers = refreshed
+                    files = {'file': ('evidence.jpg', io.BytesIO(image_data), 'image/jpeg')}
+                    res = self.session.post(url, files=files, headers=headers, timeout=15)
             if res.status_code in (200, 201):
                 data = res.json() if res.content else {}
                 img_id = data.get('id') or data.get('imageMetadataId')
@@ -275,20 +343,31 @@ class ProsperSession:
                 return 'REJECTED'
             url = f'{self.base_url}/api/sites/{self.site_id}/gate-events'
 
-        try:
-            res = self.session.post(url, json=payload, headers=headers, timeout=15)
+        def _send_post(req_headers: Dict[str, str]):
+            r = self.session.post(url, json=payload, headers=req_headers, timeout=15)
             try:
                 self.last_api_response = {
-                    'status_code': res.status_code,
-                    'json': res.json() if res.content else {},
-                    'text': res.text
+                    'status_code': r.status_code,
+                    'json': r.json() if r.content else {},
+                    'text': r.text
                 }
             except Exception:
                 self.last_api_response = {
-                    'status_code': res.status_code,
+                    'status_code': r.status_code,
                     'json': {},
-                    'text': res.text
+                    'text': r.text
                 }
+            return r
+
+        try:
+            res = _send_post(headers)
+            if res.status_code == 401:
+                log.info('prosper_gate_event_401_auto_refreshing_token',
+                         extra={'event_id': payload.get('VisitId') or payload.get('id')})
+                refreshed_headers = self._refresh_auth_after_401()
+                if 'Authorization' in refreshed_headers or 'x-api-key' in refreshed_headers:
+                    refreshed_headers['Content-Type'] = 'application/json'
+                    res = _send_post(refreshed_headers)
         except requests.exceptions.RequestException as e:
             self.last_api_response = {'status_code': 0, 'json': {}, 'text': str(e)}
             log.info('prosper_gate_event_network_offline: %s. Dispatch buffered locally in database.', e)
@@ -308,15 +387,19 @@ class ProsperSession:
             # Return response data so caller can extract visitDatabaseId for GATE_OUT
             return resp_data if resp_data else True
         if res.status_code == 401:
-            # 401 Unauthorized: token expired or rejected by cloud
+            # 401 Unauthorized even after token refresh attempt
             log.warning('prosper_gate_event_rejected_401: %s %s', res.status_code, res.text[:300],
                         extra={'status_code': res.status_code, 'body': res.text[:300]})
+            self._invalidate_token(force_dynamic=True, clear_cooldown=False)
             with self._lock:
-                self._token = None
-                self._token_expires_at = 0.0
-                self._force_dynamic_auth = True
+                self._last_auth_attempt = time.monotonic()
             return 'OFFLINE'
         if res.status_code == 409:
+            body_l = (res.text or '').lower()
+            if 'already in the yard' in body_l or 'already exists' in body_l or 'duplicate' in body_l:
+                log.info('prosper_gate_event_already_in_yard: %s %s', res.status_code, res.text[:250],
+                         extra={'status_code': res.status_code})
+                return 'DUPLICATE'
             # 409 Conflict: E.g., "Unknown visit for GATE_OUT."
             # The cloud requires a prior GATE_IN visit before GATE_OUT can be processed.
             # Mark as non-retryable to avoid continuous failed loops on test/orphan exits.
@@ -385,6 +468,13 @@ class ProsperSession:
 
         try:
             res = self.session.put(url, json=payload, headers=headers, timeout=25)
+            if res.status_code == 401:
+                log.info('prosper_put_images_401_auto_refreshing_token',
+                         extra={'cloud_event_id': cloud_event_id})
+                refreshed_headers = self._refresh_auth_after_401()
+                if 'Authorization' in refreshed_headers or 'x-api-key' in refreshed_headers:
+                    refreshed_headers['Content-Type'] = 'application/json'
+                    res = self.session.put(url, json=payload, headers=refreshed_headers, timeout=25)
         except requests.exceptions.RequestException as e:
             log.info('prosper_put_images_network_offline: %s. Deferred upload buffered locally.', e)
             return 'OFFLINE'
@@ -402,10 +492,9 @@ class ProsperSession:
 
         if res.status_code == 401:
             log.warning('prosper_put_images_rejected_401: %s', res.text[:300])
+            self._invalidate_token(force_dynamic=True, clear_cooldown=False)
             with self._lock:
-                self._token = None
-                self._token_expires_at = 0.0
-                self._force_dynamic_auth = True
+                self._last_auth_attempt = time.monotonic()
             return 'OFFLINE'
 
         if res.status_code == 404:
@@ -447,6 +536,8 @@ class CloudOutboxDispatcher:
         self._last_error: Optional[str] = None
 
         self._evidence_ready_events = set()
+        self._dispatched_events = set()
+        self._dispatched_lane_passages = {}
         self._state_lock = threading.Lock()
 
         self.device_uuid = (
@@ -706,38 +797,9 @@ class CloudOutboxDispatcher:
                 except Exception:
                     pass
 
-        # Also check companion sessions in DB if any camera is missing
-        if self.repository and hasattr(self.repository, 'db') and cntr1:
-            try:
-                with self.repository.db.sessions() as db_sess:
-                    from app.database.models import GateEvent
-                    from app.database.repositories.gate import parse_ts
-                    event_dt = parse_ts(event_record.get('timestamp')) if event_record.get('timestamp') else None
-                    stmt = select(GateEvent.id).where(
-                        GateEvent.container_number == cntr1,
-                        GateEvent.id != event_id_str
-                    )
-                    if event_dt:
-                        from datetime import timedelta
-                        stmt = stmt.where(
-                            GateEvent.timestamp >= event_dt - timedelta(seconds=300),
-                            GateEvent.timestamp <= event_dt + timedelta(seconds=300)
-                        )
-                    comp_ids = db_sess.scalars(stmt).all()
-                    for comp_id in comp_ids:
-                        if self.snapshots:
-                            c_leg = self.snapshots.root / str(comp_id)
-                            if c_leg.is_dir() and c_leg not in event_dirs:
-                                event_dirs.append(c_leg)
-                            if hasattr(self.snapshots, 'evidence_manager') and self.snapshots.evidence_manager:
-                                try:
-                                    c_ev = self.snapshots.evidence_manager.get_existing_folder(str(comp_id))
-                                    if c_ev and c_ev.is_dir() and c_ev not in event_dirs:
-                                        event_dirs.append(c_ev)
-                                except Exception:
-                                    pass
-            except Exception:
-                pass
+        # Strict evidence isolation: only search directories that natively belong to this specific passage event.
+        # NEVER borrow images across distinct events or from older timestamps to eliminate foreign container cross-contamination.
+        pass
 
         search_cams = (expected_gate_cams - set(cam_snapshots.keys())) if expected_gate_cams else {'gate-in-1', 'gate-in-2', 'gate-in-3', 'gate-out-1', 'gate-out-2', 'gate-out-3'}
         for missing_cam in search_cams:
@@ -841,7 +903,7 @@ class CloudOutboxDispatcher:
                                 if is_mismatched:
                                     break
                     if is_mismatched:
-                        log.warning('prosper_snapshot_skipped_conflicting_container', extra={
+                        log.debug('prosper_snapshot_skipped_conflicting_container', extra={
                             'camera_id': cam_id, 'snapshot_id': snap.get('id'), 'expected_container': cntr1
                         })
                         continue
@@ -1023,6 +1085,10 @@ class CloudOutboxDispatcher:
                         continue
                 cntr = ev.get('container_number')
                 from app.ocr.validator import is_valid_iso_6346
+                if ev.get('status') == 'DUPLICATE':
+                    log.info('prosper_dispatch_suppressed_duplicate_event', extra={'event_id': event_id})
+                    continue
+
                 import re
                 if not cntr or len(cntr) != 11 or not re.match(r'^[A-Z]{4}[0-9]{7}$', cntr) or not is_valid_iso_6346(cntr):
                     if self.repository:
@@ -1116,6 +1182,11 @@ class CloudOutboxDispatcher:
                                 self.repository.update_container_number(event_id, fixed)
                             except Exception:
                                 pass
+                if event_record and (event_record.get('status') == 'DUPLICATE' or event_record.get('cloud_delivery_state') == 'DUPLICATE'):
+                    log.info('prosper_dispatch_suppressed_duplicate_event', extra={'event_id': event_id})
+                    self.queue.task_done()
+                    continue
+
                 import re
                 if not cntr1 or len(cntr1) != 11 or not re.match(r'^[A-Z]{4}[0-9]{7}$', cntr1) or not is_valid_iso_6346(cntr1):
                     log.warning('prosper_dispatch_skipped_invalid_ocr', extra={'event_id': event_id, 'container_number': cntr1})
@@ -1232,12 +1303,51 @@ class CloudOutboxDispatcher:
                 if stage == 'POST':
                     # STAGE 1: Immediate POST gate event creation
                     cloud_ev_id = event_record.get('cloud_event_id') if event_record else None
-                    if cloud_ev_id and not item.get('force'):
-                        # Event already exists on cloud; transition directly to PUT
+                    if (cloud_ev_id or event_id in self._dispatched_events) and not item.get('force'):
+                        # Event already dispatched or exists on cloud; transition directly to PUT
                         item['stage'] = 'PUT'
                         self.queue.put(item)
                         self.queue.task_done()
                         continue
+
+                    # Strict Requirement: Enforce single POST dispatch per physical container passage
+                    lane_id = (event_record.get('gate_id') if event_record else None) or (obs.gate_id if obs else 'default_lane')
+                    now_m = time.monotonic()
+                    prior_dispatch = self._dispatched_lane_passages.get(lane_id)
+                    if prior_dispatch:
+                        elapsed = now_m - prior_dispatch.get('dispatched_at', 0.0)
+                        prior_event_id = prior_dispatch.get('event_id')
+                        prior_cntr = prior_dispatch.get('container_number')
+                        # Enforce single POST per physical container without ever dropping a second truck
+                        # or overwriting an already-POSTed event's container number / evidence images:
+                        # - Exact same container number: suppress duplicate POST within lock_window (default 240s).
+                        # - Optical-confusion variant (not is_distinct_container): only suppress within 25s
+                        #   (same active transit), and NEVER overwrite the already-POSTed prior event's
+                        #   container_number in SQLite (which would diverge from cloud and mix evidence folders).
+                        lock_window = float(getattr(self.settings, 'lane_transit_dedup_window_seconds', 240.0) or 240.0) if self.settings else 240.0
+                        same_exact_container = bool(prior_cntr and cntr1 and prior_cntr == cntr1)
+                        if prior_event_id != event_id and (
+                            (same_exact_container and elapsed < lock_window)
+                            or (not same_exact_container and elapsed < 25.0)
+                        ):
+                            from app.database.repositories.gate import is_distinct_container
+                            is_same_physical = same_exact_container or (
+                                bool(prior_cntr and cntr1) and not is_distinct_container(prior_cntr, cntr1)
+                            )
+                            if is_same_physical:
+                                log.info('prosper_post_suppressed_duplicate_passage_on_lane', extra={
+                                    'lane_id': lane_id,
+                                    'event_id': event_id,
+                                    'container_number': cntr1,
+                                    'prior_event_id': prior_event_id,
+                                    'prior_container_number': prior_cntr,
+                                    'elapsed_seconds': round(elapsed, 1)
+                                })
+                                if self.repository:
+                                    reason = f'Duplicate passage suppressed (already dispatched as event {prior_event_id} on {lane_id})'
+                                    self.repository.mark_cloud_delivery(event_id, 'DUPLICATE', reason)
+                                self.queue.task_done()
+                                continue
 
                     visit_id = (
                         (pre_payload.get('VisitId') if (pre_payload and isinstance(pre_payload, dict)) else None)
@@ -1323,24 +1433,44 @@ class CloudOutboxDispatcher:
                     )
 
                     if pre_payload is None and not has_proof_images:
-                        wait_duration = time.monotonic() - float(item.get('enqueued_at', time.monotonic()))
-                        # Allow up to 25.0 seconds for passage finalization and camera snapshots to save to disk
-                        if wait_duration < 25.0 and not item.get('force'):
-                            item['not_before'] = time.monotonic() + 1.0
-                            self.queue.put(item)
+                        # Retry with progressive backoff while evidence images finish saving,
+                        # but cap at 20 attempts (~90s) so an event with permanently rejected/missing
+                        # images never loops forever (e.g. attempt 1451).
+                        retry_count = int(item.get('evidence_wait_retries', 0)) + 1
+                        item['evidence_wait_retries'] = retry_count
+                        if retry_count > 20:
+                            log.warning(
+                                'prosper_post_aborted_no_valid_evidence_images: Event %s (%s) still has no valid evidence proof images after %d attempts; marking BLOCKED.',
+                                event_id, cntr1, retry_count - 1,
+                                extra={'event_id': event_id, 'container_number': cntr1, 'retry_count': retry_count - 1}
+                            )
+                            if self.repository:
+                                self.repository.mark_cloud_delivery(
+                                    event_id,
+                                    'BLOCKED',
+                                    'No valid evidence proof images available after 20 attempts'
+                                )
                             self.queue.task_done()
                             continue
 
-                        log.warning(
-                            'prosper_post_blocked_missing_evidence_images: At least minimum 1 evidence proof image is required before sending into POST API',
-                            extra={'event_id': event_id, 'container_number': cntr1, 'wait_duration': wait_duration}
-                        )
-                        if self.repository:
+                        # Progressive backoff from 1.0s up to max 5.0s
+                        backoff = min(5.0, 1.0 + (retry_count * 0.25))
+                        item['not_before'] = time.monotonic() + backoff
+
+                        # Log periodically every 10 attempts
+                        if retry_count % 10 == 1:
+                            log.info(
+                                'prosper_post_waiting_evidence_images: Waiting for evidence proof images for container %s (event %s, attempt %d). Event remains pending until valid images are saved.',
+                                cntr1, event_id, retry_count,
+                                extra={'event_id': event_id, 'container_number': cntr1, 'retry_count': retry_count}
+                            )
+                        if self.repository and retry_count == 1:
                             self.repository.mark_cloud_delivery(
                                 event_id,
-                                'BLOCKED',
-                                'Missing evidence proof images (at least 1 required for cloud POST)'
+                                'PENDING',
+                                'Waiting for evidence proof images before cloud POST'
                             )
+                        self.queue.put(item)
                         self.queue.task_done()
                         continue
 
@@ -1350,6 +1480,7 @@ class CloudOutboxDispatcher:
                     # Evaluates Container Pass status and triggers USB relay siren for GATE_OUT when pass is not generated
                     try:
                         from app.alerts.alert_manager import get_alert_manager
+                        raw_resp = getattr(self, 'last_api_response', None) or getattr(self.session, 'last_api_response', None)
                         threading.Thread(
                             target=get_alert_manager().handle_gate_api_response,
                             kwargs={
@@ -1357,7 +1488,7 @@ class CloudOutboxDispatcher:
                                 'event_type': payload.get('EventType') or (event_record.get('event_type') if event_record else 'GATE_OUT'),
                                 'container_number': cntr1 or (event_record.get('container_number') if event_record else ''),
                                 'api_result': success,
-                                'raw_response': getattr(self.session, 'last_api_response', None)
+                                'raw_response': raw_resp
                             },
                             daemon=True,
                             name=f"alert-eval-{event_id[:8]}"
@@ -1379,14 +1510,25 @@ class CloudOutboxDispatcher:
                             )
                         except Exception:
                             log.exception('prosper_alert_failed: %s', event_id)
-                    elif success in ('CONFLICT', 'REJECTED', 'SERVER_ERROR'):
+                    elif success in ('CONFLICT', 'REJECTED', 'SERVER_ERROR', 'DUPLICATE'):
                         if self.repository:
                             try:
-                                self.repository.mark_cloud_delivery(
-                                    event_id,
-                                    success,
-                                    f'Cloud returned {success} (terminal server-side constraint error or conflict: {success})'
-                                )
+                                # Never downgrade an already-delivered event (with cloud_event_id) to CONFLICT/DUPLICATE
+                                if event_record and event_record.get('cloud_event_id'):
+                                    self.repository.mark_cloud_delivery(event_id, 'DELIVERED', None, synced=True)
+                                elif success == 'DUPLICATE':
+                                    self.repository.mark_cloud_delivery(
+                                        event_id,
+                                        'DUPLICATE',
+                                        'Container already in yard on cloud (HTTP 409)',
+                                        synced=True,
+                                    )
+                                else:
+                                    self.repository.mark_cloud_delivery(
+                                        event_id,
+                                        success,
+                                        f'Cloud returned {success} (terminal server-side constraint error or conflict: {success})'
+                                    )
                             except Exception:
                                 pass
                         self.queue.task_done()
@@ -1398,6 +1540,14 @@ class CloudOutboxDispatcher:
                         self._is_online = True
                         self._last_sync_time = datetime.now(timezone.utc).isoformat()
                         self._last_error = None
+                        self._dispatched_events.add(event_id)
+                        lane_id = (event_record.get('gate_id') if event_record else None) or (obs.gate_id if obs else 'default_lane')
+                        self._dispatched_lane_passages[lane_id] = {
+                            'event_id': event_id,
+                            'container_number': cntr1,
+                            'dispatched_at': time.monotonic(),
+                            'visit_id': visit_id
+                        }
                         returned_ev_id = None
                         returned_visit_id = None
                         if isinstance(success, dict):
@@ -1537,6 +1687,14 @@ class CloudOutboxDispatcher:
                         self._is_online = True
                         self._last_sync_time = datetime.now(timezone.utc).isoformat()
                         self._last_error = None
+                        self._dispatched_events.add(event_id)
+                        lane_id = (event_record.get('gate_id') if event_record else None) or (obs.gate_id if obs else 'default_lane')
+                        self._dispatched_lane_passages[lane_id] = {
+                            'event_id': event_id,
+                            'container_number': cntr1,
+                            'dispatched_at': time.monotonic(),
+                            'visit_id': cloud_visit_id
+                        }
                         if self.repository:
                             self.repository.mark_cloud_synced(event_id, cloud_event_id=cloud_ev_id, cloud_visit_id=str(cloud_visit_id))
                         if self.metrics:

@@ -700,6 +700,146 @@ footer { display: flex; justify-content: space-between; gap: 12px; padding: 9px 
   color: #15803d;
 }
 
+/* Siren Output Selection Cards */
+.siren-targets-panel {
+  background: #ffffff;
+  border: 1.5px solid #d0d7de;
+}
+
+.siren-targets-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  margin-top: 14px;
+}
+
+.siren-target-card {
+  background: #f8fafc;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  transition: all 0.2s ease;
+}
+
+.siren-target-card.target-enabled {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.siren-target-card.target-disabled {
+  opacity: 0.75;
+  background: #f8fafc;
+}
+
+.target-card-top {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.target-icon {
+  font-size: 28px;
+  line-height: 1;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  padding: 8px;
+  border-radius: 8px;
+}
+
+.target-info h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.target-info p {
+  margin: 0;
+  font-size: 12.5px;
+  color: #64748b;
+  line-height: 1.4;
+}
+
+.target-card-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.meta-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.target-action-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.btn-target-toggle {
+  min-width: 68px;
+  padding: 6px 16px;
+  font-size: 13px;
+  font-weight: 750;
+  letter-spacing: 0.5px;
+  border-radius: 20px;
+  border: 1.5px solid #cbd5e1;
+  background: #94a3b8;
+  color: white;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.btn-target-toggle.active {
+  background: #16a34a;
+  border-color: #15803d;
+  box-shadow: 0 2px 8px rgba(22, 163, 74, 0.3);
+}
+
+.btn-target-toggle:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.target-state-badge {
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.5px;
+  color: #64748b;
+}
+
+.target-state-badge.badge-active {
+  color: #15803d;
+}
+
+.btn-test-siren-alt {
+  background: #475569;
+  color: white;
+  border: 1px solid #334155;
+  font-weight: 700;
+  font-size: 12px;
+  padding: 7px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.btn-test-siren-alt:hover:not(:disabled) {
+  background: #334155;
+}
+
 /* Hardware Status Cards */
 .hardware-actions {
   display: flex;
@@ -732,6 +872,24 @@ footer { display: flex; justify-content: space-between; gap: 12px; padding: 9px 
   border-radius: 6px;
   cursor: pointer;
   animation: buzzerPulse 1.2s infinite alternate;
+}
+
+.btn-clear-logs {
+  background: transparent;
+  color: #94a3b8;
+  border: 1px solid #334155;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.btn-clear-logs:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
+  border-color: #ef4444;
 }
 
 .hw-status-grid {
@@ -892,4 +1050,19 @@ footer { display: flex; justify-content: space-between; gap: 12px; padding: 9px 
   padding: 30px !important;
   color: #94a3b8;
   font-size: 13px;
+}
+
+.log-final-status-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.log-reason-desc {
+  font-size: 11px;
+  color: #64748b;
+  font-weight: 500;
+  line-height: 1.25;
+  max-width: 320px;
+  word-break: break-word;
 }

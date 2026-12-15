@@ -336,12 +336,15 @@
       <div class="page-heading">
         <div>
           <div class="eyebrow">AUTOMATION <span>/</span> OUT-GATE MODULE</div>
-          <h1>Alerts & External Siren</h1>
-          <p>Automated 12V–24V LED Strobe Siren activation via USB 1-Channel Relay for unauthorized Out-Gate passages without valid Container Pass.</p>
+          <h1>Alerts & Siren System</h1>
+          <p>Automated Out-Gate siren activation via External 12V–24V Strobe Siren (USB Relay) and Local Machine System Audio for unauthorized passages without valid Container Pass.</p>
         </div>
         <div class="connection">
           <span class="badge" [class.good]="outGateAlert()?.usb_relay_connected" [class.bad]="!outGateAlert()?.usb_relay_connected">
             {{ outGateAlert()?.usb_relay_connected ? 'RELAY CONNECTED' : 'RELAY DISCONNECTED' }}
+          </span>
+          <span class="badge" [class.good]="outGateAlert()?.local_siren_enabled" [class.bad]="!outGateAlert()?.local_siren_enabled">
+            {{ outGateAlert()?.local_siren_enabled ? 'LOCAL AUDIO ACTIVE' : 'LOCAL AUDIO MUTED' }}
           </span>
         </div>
       </div>
@@ -354,7 +357,7 @@
               <span class="master-icon">⚡</span>
               <div>
                 <h2>Alert System Master Switch</h2>
-                <p>When enabled, the USB relay activates the 24V strobe siren for exactly 8 seconds whenever CFS backend confirms <strong>PASS NOT GENERATED</strong> on Gate-Out.</p>
+                <p>When enabled, the configured sirens activate for exactly 8 seconds whenever CFS backend confirms <strong>PASS NOT GENERATED</strong> on Gate-Out.</p>
               </div>
             </div>
             <div class="master-toggle-controls">
@@ -370,18 +373,85 @@
           </div>
         </section>
 
+        <!-- SIREN OUTPUT SELECTION PANEL -->
+        <section class="panel siren-targets-panel">
+          <div class="section-heading">
+            <div>
+              <h2>Siren Output Channels</h2>
+              <p>Configure which sirens trigger during unauthorized Out-Gate events. External physical strobe and Local Machine sound operate independently.</p>
+            </div>
+          </div>
+          <div class="siren-targets-grid">
+            <!-- EXTERNAL SIREN CARD -->
+            <article class="siren-target-card" [class.target-enabled]="outGateAlert()?.external_siren_enabled" [class.target-disabled]="!outGateAlert()?.external_siren_enabled">
+              <div class="target-card-top">
+                <span class="target-icon">🚨</span>
+                <div class="target-info">
+                  <h3>External Strobe Siren (24V)</h3>
+                  <p>Physical relay output activating external 24V LED strobe horn mounted at the gate.</p>
+                </div>
+              </div>
+              <div class="target-card-meta">
+                <div class="meta-status">
+                  <span class="status-indicator-dot" [class.dot-green]="outGateAlert()?.usb_relay_connected" [class.dot-red]="!outGateAlert()?.usb_relay_connected"></span>
+                  <span>{{ outGateAlert()?.usb_relay_connected ? 'Relay Online' : 'Relay Disconnected' }}</span>
+                </div>
+                <div class="target-action-wrapper">
+                  <button type="button" class="btn-target-toggle" [class.active]="outGateAlert()?.external_siren_enabled" [disabled]="alertBusy()" (click)="toggleExternalSiren(!outGateAlert()?.external_siren_enabled)">
+                    {{ outGateAlert()?.external_siren_enabled ? 'ON' : 'OFF' }}
+                  </button>
+                  <span class="target-state-badge" [class.badge-active]="outGateAlert()?.external_siren_enabled">
+                    {{ outGateAlert()?.external_siren_enabled ? 'EXTERNAL SIREN ON' : 'EXTERNAL SIREN OFF' }}
+                  </span>
+                </div>
+              </div>
+            </article>
+
+            <!-- LOCAL MACHINE SIREN CARD -->
+            <article class="siren-target-card" [class.target-enabled]="outGateAlert()?.local_siren_enabled" [class.target-disabled]="!outGateAlert()?.local_siren_enabled">
+              <div class="target-card-top">
+                <span class="target-icon">🔊</span>
+                <div class="target-info">
+                  <h3>Local Machine Siren (System Audio)</h3>
+                  <p>Audible siren wail sounded through the local machine's sound hardware, PC speaker, and operator dashboard.</p>
+                </div>
+              </div>
+              <div class="target-card-meta">
+                <div class="meta-status">
+                  <span class="status-indicator-dot dot-green"></span>
+                  <span>Host Audio Ready</span>
+                </div>
+                <div class="target-action-wrapper">
+                  <button type="button" class="btn-target-toggle" [class.active]="outGateAlert()?.local_siren_enabled" [disabled]="alertBusy()" (click)="toggleLocalSiren(!outGateAlert()?.local_siren_enabled)">
+                    {{ outGateAlert()?.local_siren_enabled ? 'ON' : 'OFF' }}
+                  </button>
+                  <span class="target-state-badge" [class.badge-active]="outGateAlert()?.local_siren_enabled">
+                    {{ outGateAlert()?.local_siren_enabled ? 'LOCAL SIREN ON' : 'LOCAL SIREN OFF' }}
+                  </span>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
         <!-- HARDWARE CONNECTION STATUS -->
         <section class="panel">
           <div class="section-heading">
             <div>
-              <h2>Hardware Connection Status</h2>
-              <p>Real-time physical USB relay connection and external siren state.</p>
+              <h2>Hardware & Siren Status</h2>
+              <p>Real-time physical USB relay connection and external / local siren states.</p>
             </div>
             <div class="hardware-actions">
-              <button type="button" class="btn-test-siren" [disabled]="alertBusy()" (click)="testAlertSiren()">
-                ▶ Test Siren (8s) 🚨
+              <button type="button" class="btn-test-siren" [disabled]="alertBusy()" (click)="testAlertSiren('all')">
+                ▶ Test All Sirens (8s) 🚨
               </button>
-              @if (outGateAlert()?.relay_state === 'ON') {
+              <button type="button" class="btn-test-siren-alt" [disabled]="alertBusy()" (click)="testAlertSiren('local')">
+                🔊 Test Local
+              </button>
+              <button type="button" class="btn-test-siren-alt" [disabled]="alertBusy()" (click)="testAlertSiren('external')">
+                ⚡ Test External
+              </button>
+              @if (outGateAlert()?.is_siren_active || outGateAlert()?.relay_state === 'ON' || outGateAlert()?.local_siren_state === 'ON') {
                 <button type="button" class="btn-stop-siren" (click)="stopAlertSiren()">
                   ⏹ Emergency Stop
                 </button>
@@ -400,21 +470,21 @@
             </article>
 
             <article class="hw-card" [class.active-relay]="outGateAlert()?.relay_state === 'ON'">
-              <span class="hw-label">SIREN / STROBE (24V)</span>
+              <span class="hw-label">EXTERNAL SIREN (24V)</span>
               <div class="hw-val-row">
                 <span class="status-indicator-dot" [class.dot-red]="outGateAlert()?.relay_state === 'ON'" [class.dot-gray]="outGateAlert()?.relay_state !== 'ON'"></span>
-                <strong>{{ outGateAlert()?.relay_state === 'ON' ? 'Active (Energized)' : 'Standby (Muted)' }}</strong>
+                <strong>{{ outGateAlert()?.relay_state === 'ON' ? 'Active (Energized)' : (outGateAlert()?.external_siren_enabled ? 'Standby (Armed)' : 'Disabled (Muted)') }}</strong>
               </div>
               <small>Controlled by Relay (NO Terminal)</small>
             </article>
 
-            <article class="hw-card">
-              <span class="hw-label">ALERT AUTOMATION</span>
+            <article class="hw-card" [class.active-relay]="outGateAlert()?.local_siren_state === 'ON'">
+              <span class="hw-label">LOCAL MACHINE SIREN</span>
               <div class="hw-val-row">
-                <span class="status-indicator-dot" [class.dot-green]="outGateAlert()?.master_switch_enabled" [class.dot-gray]="!outGateAlert()?.master_switch_enabled"></span>
-                <strong>{{ outGateAlert()?.master_switch_enabled ? 'Enabled' : 'Disabled' }}</strong>
+                <span class="status-indicator-dot" [class.dot-red]="outGateAlert()?.local_siren_state === 'ON'" [class.dot-green]="outGateAlert()?.local_siren_enabled && outGateAlert()?.local_siren_state !== 'ON'" [class.dot-gray]="!outGateAlert()?.local_siren_enabled"></span>
+                <strong>{{ outGateAlert()?.local_siren_state === 'ON' ? 'Active (Sounding)' : (outGateAlert()?.local_siren_enabled ? 'Standby (Armed)' : 'Disabled (Muted)') }}</strong>
               </div>
-              <small>{{ outGateAlert()?.master_switch_enabled ? 'Monitors Gate-Out Pass Status' : 'Siren Suppressed' }}</small>
+              <small>{{ outGateAlert()?.local_device_description || 'Host System Speaker' }}</small>
             </article>
 
             <article class="hw-card">
@@ -434,7 +504,14 @@
               <h2>Alert Execution History</h2>
               <p>Chronological audit log of Out-Gate events, CFS backend pass status, and siren activations.</p>
             </div>
-            <span class="subtle">{{ outGateAlert()?.recent_logs?.length || 0 }} RECENT EVALUATIONS</span>
+            <div style="display: flex; align-items: center; gap: 12px;">
+              <span class="subtle">{{ outGateAlert()?.recent_logs?.length || 0 }} RECENT EVALUATIONS</span>
+              @if ((outGateAlert()?.recent_logs?.length || 0) > 0) {
+                <button type="button" class="btn-clear-logs" (click)="clearAlertHistory()">
+                  🗑 Clear History
+                </button>
+              }
+            </div>
           </div>
 
           <div class="alert-logs-table-container">
@@ -459,9 +536,9 @@
                     <td><span class="badge-mini">{{ log.gate_type }}</span></td>
                     <td>
                       <span class="status-pill"
-                            [class.pill-pass-ok]="log.backend_pass_status === 'PASS GENERATED'"
-                            [class.pill-pass-bad]="log.backend_pass_status === 'PASS NOT GENERATED'"
-                            [class.pill-pass-unknown]="log.backend_pass_status !== 'PASS GENERATED' && log.backend_pass_status !== 'PASS NOT GENERATED'">
+                            [class.pill-pass-ok]="isPassOk(log.backend_pass_status)"
+                            [class.pill-pass-bad]="isPassBad(log.backend_pass_status)"
+                            [class.pill-pass-unknown]="!isPassOk(log.backend_pass_status) && !isPassBad(log.backend_pass_status)">
                         {{ log.backend_pass_status }}
                       </span>
                     </td>
@@ -475,9 +552,17 @@
                     </td>
                     <td>{{ log.siren_duration }}</td>
                     <td>
-                      <strong [class.text-danger]="log.final_status === 'COMPLETED' || log.final_status === 'RELAY_FAILED'">
-                        {{ log.final_status }}
-                      </strong>
+                      <div class="log-final-status-col">
+                        <strong [class.text-danger]="log.final_status?.includes('COMPLETED') || log.final_status === 'RELAY_FAILED' || log.final_status === 'HARDWARE_DISCONNECTED'"
+                                [class.text-success]="log.final_status === 'NO ALERT' || log.final_status?.includes('GATE_IN')">
+                          {{ log.final_status }}
+                        </strong>
+                        @if (log.reason) {
+                          <div class="log-reason-desc" [title]="log.reason">
+                            {{ log.reason }}
+                          </div>
+                        }
+                      </div>
                     </td>
                 </tr>
                 } @empty {

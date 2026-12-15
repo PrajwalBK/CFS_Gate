@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     # PaddleOCR runs in its own CUDA worker so it does not contend with the
     # PyTorch YOLO process. Qwen remains a last-resort reader only.
     ocr_engine: Literal['paddleocr', 'olmocr', 'easyocr', 'qwen2_vl', 'qwen2vl'] = 'paddleocr'
-    ocr_fallback_engine: Literal['olmocr', 'easyocr', 'none'] = 'olmocr'
+    ocr_fallback_engine: Literal['olmocr', 'easyocr', 'none'] = 'easyocr'
     paddle_ocr_detection_model: str = 'PP-OCRv6_medium_det'
     paddle_ocr_recognition_model: str = 'PP-OCRv6_medium_rec'
     ocr_model_name: str = 'Qwen/Qwen2-VL-2B-Instruct'
@@ -100,15 +100,15 @@ class Settings(BaseSettings):
     min_track_hits: int = Field(default=3, ge=1)
     # One valid check-digit read is sufficient once a container is stationary;
     # additional samples remain available for ISO code extraction and review.
-    ocr_confirmations: int = Field(default=1, ge=1)
+    ocr_confirmations: int = Field(default=2, ge=1)
     ocr_max_attempts: int = Field(default=4, ge=1)
     ocr_interval_seconds: float = Field(default=.5, gt=0)
     ocr_queue_size: int = Field(default=8, ge=1, le=100)
     # The spool is a temporary OCR work area. Definitive event evidence is
     # stored under snapshots, so this must stay bounded on an edge device.
     ocr_spool_max_mb: int = Field(default=2048, ge=256)
-    gate_clear_seconds: float = Field(default=7, ge=1, le=60)
-    passage_target_frames_per_camera: int = Field(default=10, ge=1, le=100)
+    gate_clear_seconds: float = Field(default=2.0, ge=1, le=60)
+    passage_target_frames_per_camera: int = Field(default=4, ge=1, le=100)
     # Keep a confirmed event local briefly so OCR evidence can finalize
     # before the immutable cloud POST happens.
     cloud_dispatch_grace_seconds: float = Field(default=3, ge=0, le=60)
@@ -117,7 +117,7 @@ class Settings(BaseSettings):
     cloud_min_proof_quality: float = Field(default=2.5, ge=0, le=1000)
     # Maximum timestamp distance used when joining two calibrated RTSP views
     # into one candidate passage. Keep this bounded for queued traffic.
-    cross_camera_view_window_seconds: float = Field(default=5, ge=1, le=30)
+    cross_camera_view_window_seconds: float = Field(default=2.5, ge=1, le=30)
     # Uploaded videos usually have independent clocks and may show different
     # containers. Do not fuse their cameras unless an operator explicitly enables
     # synchronized-file mode.
@@ -128,10 +128,11 @@ class Settings(BaseSettings):
     gate_observation_gap_seconds: float = Field(default=2, gt=0)
     dwell_container_classes: list[str] = ['container', 'container_number', 'iso_code']
     dedup_seconds: float = Field(default=30, gt=0)
+    lane_transit_dedup_window_seconds: float = Field(default=240.0, ge=10, le=1800)
     # A tracker can be re-created when a queued truck remains in view.  Keep
     # one persisted event for the same confirmed container/lane/direction for
     # this long (45 minutes default), while leaving normal (unidentified) passage dedup unchanged.
-    same_container_event_window_seconds: float = Field(default=2700, ge=60, le=7200)
+    same_container_event_window_seconds: float = Field(default=300, ge=60, le=7200)
     track_ttl_seconds: float = Field(default=5, gt=0)
     snapshot_directory: Path = Path('snapshots')
     upload_directory: Path = Path('uploads')
@@ -162,6 +163,11 @@ class Settings(BaseSettings):
     prosper_device_uuid: str | None = None
     prosper_max_retries: int = Field(default=5, ge=1, le=20)
     prosper_queue_size: int = Field(default=200, ge=1, le=1000)
+
+    # Event data retention (automatic deletion after 7 days / 168 hours)
+    event_retention_days: int = Field(default=7, ge=1)
+    event_cleanup_interval_seconds: int = Field(default=3600, ge=1)
+    event_retention_enabled: bool = True
 
     @model_validator(mode='after')
     def validate_settings(self):

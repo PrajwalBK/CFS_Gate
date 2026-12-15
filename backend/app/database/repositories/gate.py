@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 from typing import Any
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 
 from app.database.models import Camera, DetectionRecord, GateEvent, OCRResult, Snapshot, SystemLog
 from app.domain import Observation, Validation, utcnow
@@ -277,19 +277,30 @@ class GateRepository:
                 container_num, iso_code, conf = session.get_consensus_container_number()
 
                 # Ghost/passerby elimination guard:
-                # If there is NO container number AND NO verified physical container body proof on any camera,
+                # If there is NO container number AND NO verified physical container proof across any captured frames,
                 # discard this spurious session without cluttering the database or operator UI with empty events.
                 has_container_proof = False
-                for c_id, f_cand in (best_frames or {}).items():
-                    for d in getattr(f_cand, 'detections', []):
-                        if (getattr(d, 'class_name', '') in ('container', 'container_object')
-                            and getattr(d, 'confidence', 0.0) >= 0.40
-                            and len(getattr(d, 'bbox', [])) == 4):
-                            bw = d.bbox[2] - d.bbox[0]
-                            bh = d.bbox[3] - d.bbox[1]
-                            if bw >= 60.0 and bh >= 50.0 and (bw * bh) >= 3000.0 and (bw / max(bh, 1.0)) >= 0.50:
-                                has_container_proof = True
-                                break
+                for c_id, f_list in (session.captured_frames or {}).items():
+                    for f_cand in f_list:
+                        for d in getattr(f_cand, 'detections', []):
+                            c_name = getattr(d, 'class_name', '')
+                            conf_val = getattr(d, 'confidence', 0.0)
+                            b_box = getattr(d, 'bbox', [])
+                            if len(b_box) == 4 and conf_val >= 0.20:
+                                bw = b_box[2] - b_box[0]
+                                bh = b_box[3] - b_box[1]
+                                if c_name in ('container', 'container_object'):
+                                    if bw >= 35.0 and bh >= 25.0 and (bw * bh) >= 1000.0 and (bw / max(bh, 1.0)) >= 0.20:
+                                        has_container_proof = True
+                                        break
+                                elif c_name == 'container_number' and bw >= 20.0 and bh >= 8.0:
+                                    has_container_proof = True
+                                    break
+                                elif c_name == 'iso_code' and bw >= 12.0 and bh >= 6.0:
+                                    has_container_proof = True
+                                    break
+                        if has_container_proof:
+                            break
                     if has_container_proof:
                         break
 
@@ -308,18 +319,48 @@ class GateRepository:
                     import re
                     val_check = ContainerValidator().validate(OCRRead(raw_text=container_num, confidence=conf))
                 is_valid_format = bool(container_num and len(container_num) == 11 and re.match(r'^[A-Z]{4}[0-9]{7}$', container_num))
-                is_confirmed = is_valid_format and is_valid_iso_6346(container_num)
+                matching_votes = sum(
+                    1 for c in (getattr(session, 'ocr_candidates', None) or [])
+                    if c and getattr(c, 'valid_check_digit', False) and getattr(c, 'normalized_text', '') == container_num
+                ) if container_num else 0
+                # Prevent single-frame low-confidence coincidental check-digit hallucinations (e.g. 1 reading at 64.4%-81%):
+                # Require EITHER >= 2 corroborating reads OR a high-confidence (>= 0.82) read to auto-confirm at session close.
+                has_strong_evidence = bool(matching_votes >= 2 or float(conf or 0.0) >= 0.82)
+                is_confirmed = is_valid_format and is_valid_iso_6346(container_num) and has_strong_evidence
                 status = 'CONFIRMED' if is_confirmed else 'NEEDS_REVIEW'
+
+                # Trailing low-confidence single-read misread guard (e.g. WHSU2156128 at 64.4% 8s after WHSU6736206):
+                # If this session only has 1 low-confidence read (< 0.78) and a CONFIRMED event with the same
+                # 4-letter owner prefix already passed on the same gate within 15s, do NOT spawn a fake event!
+                if container_num and not has_strong_evidence and (getattr(session, 'container_slot', 'CONTAINER_1') or 'CONTAINER_1') == 'CONTAINER_1':
+                    recent_same_prefix = db_session.scalar(select(GateEvent).where(
+                        GateEvent.id != session.event_id,
+                        GateEvent.gate_id == session.gate_id,
+                        GateEvent.status == 'CONFIRMED',
+                        GateEvent.container_number.like(f'{container_num[:4]}%'),
+                        GateEvent.timestamp >= session.created_at - timedelta(seconds=15),
+                        GateEvent.timestamp <= session.created_at + timedelta(seconds=15),
+                    ).order_by(GateEvent.timestamp.desc()))
+                    if recent_same_prefix:
+                        log.info('trailing_low_conf_misread_suppressed', extra={
+                            'session_id': session.session_id,
+                            'event_id': session.event_id,
+                            'suppressed_number': container_num,
+                            'suppressed_conf': round(float(conf or 0.0), 3),
+                            'confirmed_event_id': recent_same_prefix.id,
+                            'confirmed_number': recent_same_prefix.container_number,
+                        })
+                        return recent_same_prefix.id
 
                 slot_pos = getattr(session, 'container_slot', 'CONTAINER_1') or 'CONTAINER_1'
                 dedup_sec = float(getattr(self, 'dedup_seconds', 35.0) or 35.0)
-                same_window = float(getattr(self, 'same_container_event_window_seconds', 2700.0) or 2700.0)
+                same_window = float(getattr(self, 'same_container_event_window_seconds', 300.0) or 300.0)
                 delta = timedelta(seconds=max(dedup_sec, 60.0))
-                container_delta = timedelta(seconds=max(same_window, 2700.0))
+                container_delta = timedelta(seconds=max(same_window, 300.0))
 
-                # 45-minute same-container window check:
+                # 5-minute same-container window check:
                 # If an authoritative event with this exact container number ALREADY exists on this gate
-                # in this direction within same_container_event_window_seconds (45 mins),
+                # in this direction within same_container_event_window_seconds (default 5 mins),
                 # this current session represents a re-read, pause, or boom-barrier wait of the SAME vehicle.
                 if slot_pos == 'CONTAINER_1' and container_num:
                     prior_event = db_session.scalar(select(GateEvent).where(
@@ -332,6 +373,24 @@ class GateRepository:
                         GateEvent.timestamp >= session.created_at - container_delta,
                         GateEvent.timestamp <= session.created_at + container_delta,
                     ).order_by(GateEvent.timestamp.asc()))
+                    if not prior_event and len(container_num) == 11:
+                        # Also catch waiting-truck OCR optical variants within the same-container window
+                        # where is_distinct_container() confirms it is the SAME physical container.
+                        wait_delta = timedelta(seconds=min(float(same_window), 300.0))
+                        same_pref_cands = db_session.scalars(select(GateEvent).where(
+                            GateEvent.id != session.event_id,
+                            GateEvent.gate_id == session.gate_id,
+                            GateEvent.container_number.like(f'{container_num[:4]}%'),
+                            (GateEvent.event_type == session.direction) | (GateEvent.event_type == 'UNKNOWN'),
+                            GateEvent.status != 'DUPLICATE',
+                            func.coalesce(GateEvent.cloud_delivery_state, 'PENDING') != 'DUPLICATE',
+                            GateEvent.timestamp >= session.created_at - wait_delta,
+                            GateEvent.timestamp <= session.created_at + wait_delta,
+                        ).order_by(GateEvent.timestamp.asc())).all()
+                        for cand in same_pref_cands:
+                            if cand.container_number and not is_distinct_container(cand.container_number, container_num):
+                                prior_event = cand
+                                break
                     if prior_event:
                         if existing and existing.id != prior_event.id:
                             ex_num = existing.container_number or ''
@@ -388,6 +447,17 @@ class GateRepository:
 
                     # 3. Absorb any in-flight / draft / unverified dwell event created on the lane during this passage
                     if not existing and slot_pos == 'CONTAINER_1':
+                        # 3a. Direct session linkage: if live OCR already saved detections referencing this exact session_id
+                        if getattr(session, 'session_id', None):
+                            linked_ev_id = db_session.scalar(select(DetectionRecord.event_id).where(
+                                DetectionRecord.origin_key.like(f'%{session.session_id}%')
+                            ).limit(1))
+                            if linked_ev_id:
+                                linked_ev = db_session.get(GateEvent, linked_ev_id)
+                                if linked_ev and linked_ev.status != 'DUPLICATE':
+                                    existing = linked_ev
+
+                    if not existing and slot_pos == 'CONTAINER_1':
                         draft_cand = db_session.scalars(select(GateEvent).where(
                             GateEvent.gate_id == session.gate_id,
                             GateEvent.status != 'DUPLICATE',
@@ -400,10 +470,17 @@ class GateRepository:
                                 SystemLog.event_id == draft_cand.id,
                                 SystemLog.event_name == 'multi_camera_passage_finalized'
                             )))
+                            time_gap = abs(datetime_diff_seconds(draft_cand.timestamp, session.created_at))
                             if not is_prior_finalized:
                                 is_unverified_dwell = bool(d_num and d_num[:4] not in KNOWN_BIC_PREFIXES and is_confirmed)
-                                if not d_num or not container_num or not is_distinct_container(d_num, container_num) or is_unverified_dwell:
+                                # Also absorb if live OCR already confirmed this passage (d_num present) and session finalized without a second read within 15s
+                                is_same_live_passage = bool(d_num and not container_num and time_gap <= 15.0)
+                                if (container_num and d_num and not is_distinct_container(d_num, container_num)) or (container_num and not d_num) or is_unverified_dwell or is_same_live_passage:
                                     existing = draft_cand
+                            elif d_num and not container_num and draft_cand.status == 'CONFIRMED' and time_gap <= 12.0:
+                                # Trailing ghost session of the same truck within 12s of its CONFIRMED event:
+                                # absorb its trailing snapshots instead of spawning a duplicate NEEDS_REVIEW(None) row!
+                                existing = draft_cand
 
                     # 4. If container_num is missing, never merge into a previously confirmed event of another container.
                     # An unconfirmed detection must remain independent to prevent polluting previous container's evidence.
@@ -443,6 +520,7 @@ class GateRepository:
                     event = GateEvent(
                         id=session.event_id,
                         gate_id=session.gate_id,
+                        lane_id=session.gate_id,
                         timestamp=session.created_at,
                         event_type=session.direction,
                         container_number=container_num,
@@ -458,6 +536,8 @@ class GateRepository:
                     db_session.add(event)
                     db_session.flush()
                 else:
+                    if not existing.lane_id:
+                        existing.lane_id = session.gate_id
                     if sess_cloud_ev_id and not existing.cloud_event_id:
                         existing.cloud_event_id = sess_cloud_ev_id
                     elif existing.cloud_event_id and not sess_cloud_ev_id:
@@ -503,6 +583,31 @@ class GateRepository:
                         existing.container_number = container_num
                     if iso_code and not existing.iso_code_1:
                         existing.iso_code_1 = iso_code
+
+                # Absorb any nearby NEEDS_REVIEW ghost event on the same gate within +-12s
+                # (either no container number OR unconfirmed same-owner-prefix misread like WHSU0312962),
+                # preserving all snapshots onto this confirmed event.
+                final_ev_obj = db_session.get(GateEvent, target_event_id)
+                if final_ev_obj and final_ev_obj.status == 'CONFIRMED' and final_ev_obj.container_number and len(final_ev_obj.container_number) == 11:
+                    nearby_ghosts = db_session.scalars(select(GateEvent).where(
+                        GateEvent.id != target_event_id,
+                        GateEvent.gate_id == session.gate_id,
+                        GateEvent.status == 'NEEDS_REVIEW',
+                        (GateEvent.container_number.is_(None) | GateEvent.container_number.like(f'{final_ev_obj.container_number[:4]}%')),
+                        GateEvent.timestamp >= session.created_at - timedelta(seconds=12),
+                        GateEvent.timestamp <= session.created_at + timedelta(seconds=12),
+                    )).all()
+                    for ghost in nearby_ghosts:
+                        db_session.execute(
+                            update(Snapshot).where(Snapshot.event_id == ghost.id).values(event_id=target_event_id)
+                        )
+                        db_session.execute(
+                            update(DetectionRecord).where(DetectionRecord.event_id == ghost.id).values(event_id=target_event_id)
+                        )
+                        ghost.status = 'DUPLICATE'
+                        ghost.cloud_delivery_state = 'DUPLICATE'
+                        ghost.cloud_synced = True
+                        ghost.cloud_delivery_error = f'Nearby NEEDS_REVIEW ghost merged into {target_event_id} ({final_ev_obj.container_number})'
 
                 # Save the independent BEST frame for EVERY camera on this gate that captured a container
                 primary_det_id = None
@@ -665,30 +770,44 @@ class GateRepository:
 
                 # Ensure at least one detection record exists for the primary camera
                 if not primary_det_id:
-                    primary_det_id = str(uuid4())
-                    primary_cam = session.cameras[0] if session.cameras else 'camera-1'
-                    db_session.add(DetectionRecord(
-                        id=primary_det_id,
-                        event_id=target_event_id,
-                        camera_id=primary_cam,
-                        origin_key=f"session:{session.session_id}",
-                        track_id=int(getattr(session, 'track_id', 1) or 1),
-                        class_name='container',
-                        confidence=max(0.85, conf),
-                        bbox=[0.0, 0.0, 1.0, 1.0],
-                        timestamp=session.created_at
-                    ))
+                    orig_k = f"session:{session.session_id}"
+                    existing_det = db_session.scalar(select(DetectionRecord).where(DetectionRecord.origin_key == orig_k))
+                    if existing_det:
+                        primary_det_id = existing_det.id
+                    else:
+                        primary_det_id = str(uuid4())
+                        primary_cam = session.cameras[0] if session.cameras else 'camera-1'
+                        db_session.add(DetectionRecord(
+                            id=primary_det_id,
+                            event_id=target_event_id,
+                            camera_id=primary_cam,
+                            origin_key=orig_k,
+                            track_id=int(getattr(session, 'track_id', 1) or 1),
+                            class_name='container',
+                            confidence=max(0.85, conf),
+                            bbox=[0.0, 0.0, 1.0, 1.0],
+                            timestamp=session.created_at
+                        ))
                 if container_num:
-                    db_session.add(OCRResult(
-                        id=str(uuid4()),
-                        detection_id=primary_det_id,
-                        raw_text=container_num,
-                        normalized_text=container_num,
-                        confidence=conf,
-                        valid_format=is_valid_format,
-                        valid_check_digit=is_valid_iso_6346(container_num),
-                        validation_status='VALID' if is_confirmed else 'INVALID_CHECK_DIGIT'
-                    ))
+                    existing_ocr = db_session.scalar(select(OCRResult).where(OCRResult.detection_id == primary_det_id))
+                    if existing_ocr:
+                        existing_ocr.raw_text = container_num
+                        existing_ocr.normalized_text = container_num
+                        existing_ocr.confidence = max(existing_ocr.confidence, conf)
+                        existing_ocr.valid_format = is_valid_format
+                        existing_ocr.valid_check_digit = is_valid_iso_6346(container_num)
+                        existing_ocr.validation_status = 'VALID' if is_confirmed else 'INVALID_CHECK_DIGIT'
+                    else:
+                        db_session.add(OCRResult(
+                            id=str(uuid4()),
+                            detection_id=primary_det_id,
+                            raw_text=container_num,
+                            normalized_text=container_num,
+                            confidence=conf,
+                            valid_format=is_valid_format,
+                            valid_check_digit=is_valid_iso_6346(container_num),
+                            validation_status='VALID' if is_confirmed else 'INVALID_CHECK_DIGIT'
+                        ))
 
                 db_session.add(SystemLog(
                     id=str(uuid4()),
@@ -1075,33 +1194,72 @@ class GateRepository:
                     if existing and existing.event_type == 'UNKNOWN' and obs.direction != 'UNKNOWN':
                         existing.event_type = obs.direction
                 is_second_slot = getattr(obs, 'slot_position', 'CONTAINER_1') in ('REAR', 'CONTAINER_2')
+                bound_to_active_passage = False
+
+                def _can_bind_active_passage(active_ev) -> bool:
+                    """Passage-First Lock: an unfinalized active passage on the same gate owns ALL
+                    camera reads/snapshots for that physical container (even if one camera misreads OCR),
+                    unless this is a genuine high-confidence twin 20ft container."""
+                    if not active_ev or active_ev.gate_id != obs.gate_id:
+                        return False
+                    is_fin = bool(session.scalar(select(SystemLog.id).where(
+                        SystemLog.event_id == active_ev.id,
+                        SystemLog.event_name == 'multi_camera_passage_finalized'
+                    )))
+                    active_dt = abs(datetime_diff_seconds(active_ev.timestamp, obs.detection.frame_timestamp))
+                    obs_c = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                    obs_st = getattr(obs.ocr, 'size_type', None)
+                    ex_20ft = bool(
+                        (active_ev.iso_code_1 and str(active_ev.iso_code_1).upper().startswith('2'))
+                        or (obs_st and str(obs_st).upper().startswith('2'))
+                    )
+                    is_twin_20 = bool(
+                        ex_20ft
+                        and number and active_ev.container_number
+                        and is_valid_iso_6346(number) and is_valid_iso_6346(active_ev.container_number)
+                        and number[:4] in KNOWN_BIC_PREFIXES and active_ev.container_number[:4] in KNOWN_BIC_PREFIXES
+                        and is_distinct_container(active_ev.container_number, number)
+                        and obs_c >= 0.85
+                    )
+                    if not is_fin and not is_twin_20 and active_dt <= 45.0:
+                        return True
+                    act_num = active_ev.container_number or ''
+                    raw_t = (getattr(obs.ocr, 'raw_text', '') or '').strip().upper()
+                    m_raw_pref = re.search(r'[A-Z]{4}', raw_t)
+                    r_pref = m_raw_pref.group(0) if m_raw_pref else None
+                    is_r_container = bool(r_pref in KNOWN_BIC_PREFIXES or (r_pref and len(r_pref) == 4 and r_pref.endswith(('U', 'J', 'Z'))))
+                    pref_conflict = bool(r_pref and act_num and len(act_num) >= 4 and is_r_container and sum(1 for a, b in zip(r_pref[:3], act_num[:3]) if a == b) == 0)
+                    if not is_second_slot and (is_distinct_container(active_ev.container_number, number) or pref_conflict):
+                        return False
+                    return True
+
                 if not existing and getattr(obs, 'event_id', None):
                     active = session.get(GateEvent, obs.event_id)
-                    if active and active.gate_id == obs.gate_id:
-                        act_num = active.container_number or ''
-                        raw_t = (getattr(obs.ocr, 'raw_text', '') or '').strip().upper()
-                        m_raw_pref = re.search(r'[A-Z]{4}', raw_t)
-                        r_pref = m_raw_pref.group(0) if m_raw_pref else None
-                        is_r_container = bool(r_pref in KNOWN_BIC_PREFIXES or (r_pref and len(r_pref) == 4 and r_pref.endswith(('U', 'J', 'Z'))))
-                        pref_conflict = bool(r_pref and act_num and len(act_num) >= 4 and is_r_container and sum(1 for a, b in zip(r_pref[:3], act_num[:3]) if a == b) == 0)
-                        if not is_second_slot and (is_distinct_container(active.container_number, number) or pref_conflict):
-                            pass  # Distinct containers! Never merge!
-                        else:
-                            existing = active
+                    if _can_bind_active_passage(active):
+                        existing = active
+                        bound_to_active_passage = True
 
                 if ongoing_event_id and not existing:
                     active = session.get(GateEvent, ongoing_event_id)
-                    if active and active.gate_id == obs.gate_id:
-                        act_num = active.container_number or ''
-                        raw_t = (getattr(obs.ocr, 'raw_text', '') or '').strip().upper()
-                        m_raw_pref = re.search(r'[A-Z]{4}', raw_t)
-                        r_pref = m_raw_pref.group(0) if m_raw_pref else None
-                        is_r_container = bool(r_pref in KNOWN_BIC_PREFIXES or (r_pref and len(r_pref) == 4 and r_pref.endswith(('U', 'J', 'Z'))))
-                        pref_conflict = bool(r_pref and act_num and len(act_num) >= 4 and is_r_container and sum(1 for a, b in zip(r_pref[:3], act_num[:3]) if a == b) == 0)
-                        if not is_second_slot and (is_distinct_container(active.container_number, number) or pref_conflict):
-                            pass  # Distinct containers! Never merge!
-                        else:
-                            existing = active
+                    if _can_bind_active_passage(active):
+                        existing = active
+                        bound_to_active_passage = True
+
+                if not existing and number and len(number) == 11 and not is_second_slot:
+                    obs_conf_lookup = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                    if obs_conf_lookup < 0.85:
+                        obs_is_20ft = bool(getattr(obs.ocr, 'size_type', None) and str(obs.ocr.size_type).upper().startswith('2'))
+                        cand_same_pref = session.scalar(select(GateEvent).where(
+                            GateEvent.gate_id == obs.gate_id,
+                            GateEvent.status != 'DUPLICATE',
+                            GateEvent.container_number.like(f'{number[:4]}%'),
+                            GateEvent.timestamp >= obs.detection.frame_timestamp - timedelta(seconds=5),
+                            GateEvent.timestamp <= obs.detection.frame_timestamp + timedelta(seconds=5),
+                        ).order_by(GateEvent.timestamp.desc()))
+                        if cand_same_pref and not (
+                            obs_is_20ft and cand_same_pref.iso_code_1 and str(cand_same_pref.iso_code_1).upper().startswith('2')
+                        ):
+                            existing = cand_same_pref
 
                 if obs.origin_key.startswith('dwell:') and existing:
                     time_diff = datetime_diff_seconds(existing.timestamp, obs.detection.frame_timestamp)
@@ -1112,13 +1270,49 @@ class GateRepository:
                         num_digits[-5:] == ex_digits[-5:] or
                         num_digits in ex_digits
                     ))
+
+                    # Check whether this observation belongs to the exact same continuous dwell occupancy session (zone never cleared)
+                    dwell_parts = obs.origin_key.split(':')
+                    same_dwell_session = False
+                    if len(dwell_parts) >= 3:
+                        dwell_session_prefix = ':'.join(dwell_parts[:3]) + ':%'
+                        same_dwell_session = bool(session.scalar(select(DetectionRecord.id).where(
+                            DetectionRecord.event_id == existing.id,
+                            DetectionRecord.origin_key.like(dwell_session_prefix)
+                        ).limit(1)))
+
+                    # Same container identity (identical string OR recognized OCR character confusion)
+                    is_same_container_identity = bool(
+                        number and existing.container_number and
+                        (number == existing.container_number or not is_distinct_container(existing.container_number, number))
+                    )
+
+                    # Same-owner-prefix rapid OCR misread within 5s (< 85% conf, non-twin 20ft)
+                    obs_conf_early = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                    same_owner_prefix_rapid_early = bool(
+                        number and existing.container_number
+                        and len(number) == 11 and len(existing.container_number) == 11
+                        and number[:4] == existing.container_number[:4]
+                        and number != existing.container_number
+                        and time_diff <= 5.0
+                        and obs_conf_early < 0.85
+                        and not (
+                            (existing.iso_code_1 and str(existing.iso_code_1).upper().startswith('2'))
+                            and (getattr(obs.ocr, 'size_type', None) and str(obs.ocr.size_type).upper().startswith('2'))
+                        )
+                    )
+
+                    same_dwell_window = max(float(same_container_window_seconds or 0), 300.0)
                     is_same_container = bool(
-                        time_diff <= max(dedup_seconds, 35.0) and (
+                        bound_to_active_passage or
+                        (same_dwell_session and is_same_container_identity and time_diff <= same_dwell_window) or
+                        same_owner_prefix_rapid_early or
+                        (time_diff <= max(dedup_seconds, 35.0) and (
                             (number and number == existing.container_number) or
                             digits_match or
-                            (number and existing.container_number and not is_distinct_container(number, existing.container_number)) or
+                            is_same_container_identity or
                             (number and existing.container_number and ocr_similarity_score(number, existing.container_number) >= 0.55)
-                        )
+                        ))
                     )
                     if not is_same_container:
                         # Only separate as a new cleared passage if there is a distinct valid container number
@@ -1129,12 +1323,7 @@ class GateRepository:
                             number != existing.container_number and
                             is_distinct_container(existing.container_number, number)
                         )
-                        is_confused_same_container = bool(
-                            number and existing.container_number and
-                            number != existing.container_number and
-                            not is_distinct_container(existing.container_number, number)
-                        )
-                        split_threshold = max(float(same_container_window_seconds or 0), dedup_seconds, 600.0) if is_confused_same_container else max(dedup_seconds, 35.0)
+                        split_threshold = same_dwell_window if same_dwell_session else max(dedup_seconds, 35.0)
                         if is_distinct_read and not is_second_slot:
                             existing = None
                             was_cleared_passage = True
@@ -1154,18 +1343,30 @@ class GateRepository:
                                     DetectionRecord.camera_id == obs.detection.camera_id,
                                     DetectionRecord.origin_key.like('dwell:%'),
                                     DetectionRecord.origin_key != obs.origin_key))
-                                if prior_view:
+                                if prior_view and not same_dwell_session:
                                     existing = None  # New cleared passage, not time-window fusion.
                                     was_cleared_passage = True
 
                 if (existing and number and existing.container_number and
                         number != existing.container_number):
-                    if not is_second_slot and is_distinct_container(existing.container_number, number):
+                    ex_obs_dt = abs(datetime_diff_seconds(existing.timestamp, obs.detection.frame_timestamp))
+                    obs_conf_chk = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                    same_owner_prefix_rapid = (
+                        len(number) == 11 and len(existing.container_number) == 11
+                        and number[:4] == existing.container_number[:4]
+                        and ex_obs_dt <= 5.0
+                        and obs_conf_chk < 0.85
+                        and not (
+                            (existing.iso_code_1 and str(existing.iso_code_1).upper().startswith('2'))
+                            and (getattr(obs.ocr, 'size_type', None) and str(obs.ocr.size_type).upper().startswith('2'))
+                        )
+                    )
+                    if not is_second_slot and not bound_to_active_passage and not same_owner_prefix_rapid and is_distinct_container(existing.container_number, number):
                         # Genuine distinct identities on different containers!
                         # NEVER merge into existing, and NEVER attach snapshots across different containers!
                         existing = None
                     else:
-                        # Check if this is an OCR variation on the same container (fuzzy match or higher confidence read)
+                        # Check if this is an OCR variation on the same container (fuzzy match, same owner prefix within 5s, active passage, or higher confidence read)
                         ocr_sim = ocr_similarity_score(number, existing.container_number)
                         num_digits = ''.join(c for c in number if c.isdigit())
                         ex_digits = ''.join(c for c in existing.container_number if c.isdigit())
@@ -1182,7 +1383,7 @@ class GateRepository:
                             .where(DetectionRecord.event_id == existing.id, OCRResult.valid_check_digit == True)
                         ) or 0.0
 
-                        if ocr_sim >= 0.45 or digits_overlap:
+                        if ocr_sim >= 0.45 or digits_overlap or same_owner_prefix_rapid or bound_to_active_passage:
                             # Same physical container, OCR read improved or varied!
                             ex_is_valid = bool(existing.container_number and is_valid_iso_6346(existing.container_number))
                             obs_is_valid = bool(number and is_valid_iso_6346(number))
@@ -1190,17 +1391,17 @@ class GateRepository:
                             obs_pref_known = bool(number and number[:4] in KNOWN_BIC_PREFIXES)
                             if not ex_is_valid and obs_is_valid:
                                 existing.container_number = number
-                                if obs.confirmed:
+                                if obs.confirmed and obs_conf >= 0.75:
                                     existing.status = 'CONFIRMED'
                             elif obs_is_valid and obs_pref_known and not ex_pref_known:
                                 # Upgrade unverified prefix to registered BIC operator prefix!
                                 existing.container_number = number
-                                if obs.confirmed:
+                                if obs.confirmed and obs_conf >= 0.75:
                                     existing.status = 'CONFIRMED'
                             elif obs_is_valid and (not ex_is_valid or obs_conf > prior_best_conf):
                                 # Upgrade to higher-confidence verified read (e.g. 99% close-up over 77% distant read)
                                 existing.container_number = number
-                                if obs.confirmed:
+                                if obs.confirmed and obs_conf >= 0.75:
                                     existing.status = 'CONFIRMED'
                             else:
                                 number = existing.container_number or number
@@ -1209,20 +1410,50 @@ class GateRepository:
                             if not is_second_slot:
                                 existing = None
 
+                raw_size_type = getattr(obs.ocr, 'size_type', None)
+                from app.ocr.validator import is_valid_iso_size_code
+                size_type = raw_size_type if is_valid_iso_size_code(raw_size_type) else None
                 created = existing is None
                 event_id = existing.id if existing else (getattr(obs, 'event_id', None) or str(uuid4()))
                 if created and session.get(GateEvent, event_id):
                     existing_in_db = session.get(GateEvent, event_id)
                     time_diff = datetime_diff_seconds(existing_in_db.timestamp, obs.detection.frame_timestamp)
-                    dwell_win = float(same_container_window_seconds or 2700.0)
-                    if is_distinct_container(existing_in_db.container_number, number) or time_diff > max(dwell_win, 2700.0):
+                    dwell_win = float(same_container_window_seconds or 300.0)
+                    is_finalized_prior = bool(session.scalar(select(SystemLog.id).where(
+                        SystemLog.event_id == existing_in_db.id,
+                        SystemLog.event_name == 'multi_camera_passage_finalized'
+                    )))
+                    # Detect genuine twin 20ft containers on the same trailer (e.g. HMMU2218666 @ 96% + TLLU8215439 @ 97%, both 22G1):
+                    # Both must be high-confidence (>=0.85), valid ISO 6346, known BIC prefixes, distinct identities, and 20ft ISO.
+                    obs_conf_val = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                    ex_is_20ft = bool(
+                        (existing_in_db.iso_code_1 and str(existing_in_db.iso_code_1).upper().startswith('2'))
+                        or (size_type and str(size_type).upper().startswith('2'))
+                    )
+                    is_genuine_twin_20ft = bool(
+                        ex_is_20ft
+                        and number and existing_in_db.container_number
+                        and is_valid_iso_6346(number) and is_valid_iso_6346(existing_in_db.container_number)
+                        and number[:4] in KNOWN_BIC_PREFIXES and existing_in_db.container_number[:4] in KNOWN_BIC_PREFIXES
+                        and is_distinct_container(existing_in_db.container_number, number)
+                        and obs_conf_val >= 0.85
+                    )
+                    # If this observation explicitly carries the SAME active passage event_id within the same transit
+                    # (not a finalized prior passage, and NOT a genuine high-confidence twin 20ft container),
+                    # keep it on the same event so CharacterConsensus resolves ONE winner!
+                    same_active_transit = (
+                        not is_finalized_prior
+                        and not is_genuine_twin_20ft
+                        and existing_in_db.gate_id == obs.gate_id
+                        and time_diff <= 45.0
+                    )
+                    if not same_active_transit and (is_distinct_container(existing_in_db.container_number, number) or time_diff > max(dwell_win, 300.0)):
                         event_id = str(uuid4())
                         existing = None
                     else:
                         existing = existing_in_db
                         created = False
                         event_id = existing.id
-                size_type = getattr(obs.ocr, 'size_type', None)
                 if created:
                     if not number and not obs.confirmed:
                         cname = getattr(obs.detection, 'class_name', '')
@@ -1230,24 +1461,32 @@ class GateRepository:
                         bh = (obs.detection.bbox[3] - obs.detection.bbox[1]) if len(getattr(obs.detection, 'bbox', [])) == 4 else 0
                         if cname not in ('container', 'container_object') or bw < 60.0 or bh < 50.0:
                             return event_id, False
+                    init_conf = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                    # Inside an active passage session (obs.event_id set), require >= 0.85 to confirm on frame #1;
+                    # otherwise stay NEEDS_REVIEW until a 2nd agreeing read confirms it (or session close >= 0.82).
+                    init_min_conf = 0.85 if getattr(obs, 'event_id', None) else 0.75
+                    init_confirmed = bool(obs.confirmed and number and is_valid_iso_6346(number) and init_conf >= init_min_conf)
                     session.add(GateEvent(
-                        id=event_id, gate_id=obs.gate_id, timestamp=obs.detection.frame_timestamp,
+                        id=event_id, gate_id=obs.gate_id, lane_id=obs.gate_id,
+                        timestamp=obs.detection.frame_timestamp,
                         container_number=number,
                         container_number_2=None,
                         iso_code_1=size_type,
                         iso_code_2=None,
                         is_twin=False,
                         event_type=obs.direction,
-                        status='CONFIRMED' if obs.confirmed else 'NEEDS_REVIEW',
+                        status='CONFIRMED' if init_confirmed else 'NEEDS_REVIEW',
                     ))
                     session.flush()
                 else:
+                    if not existing.lane_id:
+                        existing.lane_id = obs.gate_id
                     existing.is_twin = False
                     existing.container_number_2 = None
                     existing.iso_code_2 = None
                     all_reads = []
-                    for ocr_rec in session.scalars(
-                        select(OCRResult)
+                    for ocr_rec, det_cam_id in session.execute(
+                        select(OCRResult, DetectionRecord.camera_id)
                         .join(DetectionRecord, OCRResult.detection_id == DetectionRecord.id)
                         .where(DetectionRecord.event_id == existing.id)
                     ).all():
@@ -1258,16 +1497,27 @@ class GateRepository:
                             valid_format=bool(getattr(ocr_rec, 'valid_format', False)),
                             valid_check_digit=bool(getattr(ocr_rec, 'valid_check_digit', False)),
                             validation_status=getattr(ocr_rec, 'validation_status', '') or '',
-                            size_type=getattr(ocr_rec, 'size_type', None)
+                            size_type=getattr(ocr_rec, 'size_type', None),
+                            camera_id=det_cam_id,
                         ))
                     if obs.ocr:
-                        all_reads.append(obs.ocr)
+                        from dataclasses import replace as _dc_replace
+                        obs_cam_id = getattr(obs.ocr, 'camera_id', None) or getattr(obs.detection, 'camera_id', None)
+                        all_reads.append(_dc_replace(obs.ocr, camera_id=obs_cam_id) if isinstance(obs.ocr, Validation) else obs.ocr)
 
                     consensus_val = CharacterConsensus.resolve(all_reads)
-                    if consensus_val and consensus_val.normalized_text and consensus_val.valid_check_digit and is_valid_iso_6346(consensus_val.normalized_text):
-                        existing.container_number = consensus_val.normalized_text
-                        existing.status = 'CONFIRMED'
-                        if consensus_val.size_type:
+                    if consensus_val and getattr(consensus_val, 'validation_status', '') == 'AMBIGUOUS':
+                        # Cross-camera OCR conflict: NEVER confirm a contested container number
+                        # (prevents false out-gate siren alarms!). Route to NEEDS_REVIEW for operator check.
+                        existing.status = 'NEEDS_REVIEW'
+                    elif consensus_val and consensus_val.normalized_text and consensus_val.valid_check_digit and is_valid_iso_6346(consensus_val.normalized_text):
+                        win_txt = consensus_val.normalized_text
+                        win_votes = sum(1 for r in all_reads if r.valid_check_digit and r.normalized_text == win_txt)
+                        win_max_conf = max((float(r.confidence or 0.0) for r in all_reads if r.valid_check_digit and r.normalized_text == win_txt), default=float(consensus_val.confidence or 0.0))
+                        existing.container_number = win_txt
+                        if win_votes >= 2 or win_max_conf >= 0.75:
+                            existing.status = 'CONFIRMED'
+                        if consensus_val.size_type and is_valid_iso_size_code(consensus_val.size_type):
                             existing.iso_code_1 = consensus_val.size_type
                     else:
                         prior_best_conf = session.scalar(
@@ -1279,14 +1529,17 @@ class GateRepository:
                         is_obs_valid_iso = bool(number and is_valid_iso_6346(number))
                         if (not existing.container_number and is_obs_valid_iso) or (is_obs_valid_iso and obs_conf >= prior_best_conf) or (obs.confirmed and obs_conf >= prior_best_conf):
                             existing.container_number = number or existing.container_number
-                            if is_obs_valid_iso:
+                            if is_obs_valid_iso and obs_conf >= 0.75:
                                 existing.status = 'CONFIRMED'
                         if size_type and not existing.iso_code_1:
                             existing.iso_code_1 = size_type
                         elif size_type and obs_conf >= prior_best_conf:
                             existing.iso_code_1 = size_type
                     if obs.confirmed:
-                        existing.status = 'CONFIRMED'
+                        obs_conf_cur = float(getattr(obs.ocr, 'confidence', 0.0) or 0.0)
+                        cur_votes = sum(1 for r in all_reads if r.valid_check_digit and r.normalized_text == (existing.container_number or number))
+                        if cur_votes >= 2 or obs_conf_cur >= 0.75:
+                            existing.status = 'CONFIRMED'
                 detection_id = str(uuid4())
                 session.add(DetectionRecord(
                     id=detection_id, event_id=event_id, camera_id=obs.detection.camera_id,
@@ -1798,7 +2051,7 @@ class GateRepository:
             )
             return int(session.scalar(query) or 0)
 
-    def clean_duplicate_events(self, max_gap_seconds: int = 2700, snapshots=None):
+    def clean_duplicate_events(self, max_gap_seconds: int = 300, snapshots=None):
         """
         Merges and removes duplicate events created for the same container within dwell windows.
         Re-parents detections and snapshots strictly within the passage window, resolving true consensus.
@@ -2017,7 +2270,7 @@ class GateRepository:
 
             return merged_count
 
-    def canonical_event_id(self, event_id: str, max_gap_seconds: int = 2700, snapshots=None):
+    def canonical_event_id(self, event_id: str, max_gap_seconds: int = 300, snapshots=None):
         """Return the oldest confirmed event for a duplicate dwell identity, comparing
         exact container numbers, capture timestamps, and snapshot image similarity."""
         with self.db.sessions() as session:
@@ -2097,3 +2350,108 @@ class GateRepository:
                         return cand.id
 
             return event_id
+
+    def get_expired_events(self, now: datetime | None = None, retention_days: int = 7) -> list[dict]:
+        """Retrieve events whose independent retention period has passed.
+        
+        An event is expired when:
+        1. expires_at is set and expires_at <= now
+        2. OR expires_at is NULL and coalesce(created_at, timestamp) <= now - retention_days
+        """
+        ref_time = now or utcnow()
+        threshold_dt = ref_time - timedelta(days=retention_days)
+        with self.db.sessions() as session:
+            stmt = select(GateEvent).where(
+                or_(
+                    GateEvent.expires_at <= ref_time,
+                    and_(
+                        GateEvent.expires_at.is_(None),
+                        func.coalesce(GateEvent.created_at, GateEvent.timestamp) <= threshold_dt,
+                    )
+                )
+            ).order_by(func.coalesce(GateEvent.created_at, GateEvent.timestamp).asc())
+            rows = session.scalars(stmt).all()
+            return [serialize(r) for r in rows]
+
+    def get_event_snapshot_paths(self, event_id: str) -> list[str]:
+        """Get all stored image paths for an event from the snapshots table."""
+        with self.db.sessions() as session:
+            paths = session.scalars(
+                select(Snapshot.image_path).where(Snapshot.event_id == event_id)
+            ).all()
+            return [p for p in paths if p]
+
+    def delete_event(self, event_id: str) -> dict:
+        """Permanently delete an event and all associated database records.
+        
+        Deletes in order of foreign key dependencies:
+        1. OCRResult (via DetectionRecord.event_id)
+        2. DetectionRecord
+        3. Snapshot
+        4. SystemLog
+        5. GateEvent
+        """
+        result = {
+            'event_id': event_id,
+            'deleted_ocr': 0,
+            'deleted_detections': 0,
+            'deleted_snapshots': 0,
+            'deleted_logs': 0,
+            'deleted_event': 0,
+            'success': False,
+        }
+        with self._write_lock, self.db.sessions.begin() as session:
+            event = session.get(GateEvent, event_id)
+            if not event:
+                return result
+
+            # 1. OCR Results linked to Detections for this event
+            det_ids = session.scalars(
+                select(DetectionRecord.id).where(DetectionRecord.event_id == event_id)
+            ).all()
+            if det_ids:
+                ocr_del = session.execute(
+                    delete(OCRResult).where(OCRResult.detection_id.in_(det_ids))
+                )
+                result['deleted_ocr'] = ocr_del.rowcount or 0
+
+            # 2. Detections
+            det_del = session.execute(
+                delete(DetectionRecord).where(DetectionRecord.event_id == event_id)
+            )
+            result['deleted_detections'] = det_del.rowcount or 0
+
+            # 3. Snapshots
+            snap_del = session.execute(
+                delete(Snapshot).where(Snapshot.event_id == event_id)
+            )
+            result['deleted_snapshots'] = snap_del.rowcount or 0
+
+            # 4. System logs
+            log_del = session.execute(
+                delete(SystemLog).where(SystemLog.event_id == event_id)
+            )
+            result['deleted_logs'] = log_del.rowcount or 0
+
+            # 5. GateEvent
+            session.delete(event)
+            result['deleted_event'] = 1
+            result['success'] = True
+
+        log.info('event_database_deleted', extra=result)
+        return result
+
+    def update_container_number(self, event_id: str, container_number: str) -> bool:
+        """Update an event's container number (and promote to CONFIRMED if valid ISO 6346)."""
+        if not event_id or not container_number:
+            return False
+        with self._write_lock, self.db.sessions.begin() as session:
+            event = session.get(GateEvent, event_id)
+            if not event:
+                return False
+            event.container_number = container_number
+            if is_valid_iso_6346(container_number) and event.status != 'DUPLICATE':
+                event.status = 'CONFIRMED'
+            session.flush()
+            return True
+

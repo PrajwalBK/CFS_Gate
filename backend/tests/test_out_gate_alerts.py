@@ -285,3 +285,228 @@ def test_parse_container_pass_status_explicit_error_text():
         "text": "Conflict: Container pass not generated for MSCU1234567."
     }
     assert parse_container_pass_status(None, raw_resp) == "PASS_NOT_GENERATED"
+
+
+# ---------------------------------------------------------------------------
+# LOCAL MACHINE SIREN TESTS
+# ---------------------------------------------------------------------------
+
+def test_16_local_siren_only_activation(alert_mgr, mock_relay):
+    """When user selects only Local Machine, local siren sounds and external relay is skipped."""
+    mock_local = MagicMock()
+    mock_local.start.return_value = True
+    mock_local.stop.return_value = True
+    alert_mgr.local_siren = mock_local
+
+    alert_mgr.config.set_enabled(True)
+    alert_mgr.config.set_external_siren(False)
+    alert_mgr.config.set_local_siren(True)
+
+    res = alert_mgr.handle_gate_api_response(
+        event_id="EVT_LOCAL_01",
+        event_type="GATE_OUT",
+        container_number="LOCU1234567",
+        api_result={"passGenerated": False}
+    )
+    assert res['final_status'] == "COMPLETED"
+    assert res['external_siren_status'] == "SKIPPED"
+    assert res['local_siren_status'] == "SUCCESS"
+    mock_relay.turn_on.assert_not_called()
+    mock_local.start.assert_called_once()
+
+
+def test_17_external_siren_only_activation(alert_mgr, mock_relay):
+    """When user turns off Local Machine and keeps External on, only external relay sounds."""
+    mock_local = MagicMock()
+    mock_local.start.return_value = True
+    mock_local.stop.return_value = True
+    alert_mgr.local_siren = mock_local
+
+    alert_mgr.config.set_enabled(True)
+    alert_mgr.config.set_external_siren(True)
+    alert_mgr.config.set_local_siren(False)
+
+    res = alert_mgr.handle_gate_api_response(
+        event_id="EVT_EXT_01",
+        event_type="GATE_OUT",
+        container_number="EXTU1234567",
+        api_result={"passGenerated": False}
+    )
+    assert res['final_status'] == "COMPLETED"
+    assert res['external_siren_status'] == "SUCCESS"
+    assert res['local_siren_status'] == "SKIPPED"
+    mock_relay.turn_on.assert_called_once()
+    mock_local.start.assert_not_called()
+
+
+def test_18_both_sirens_activation_and_emergency_stop(alert_mgr, mock_relay):
+    """When both are on, both activate; emergency stop silences both immediately."""
+    mock_local = MagicMock()
+    mock_local.start.return_value = True
+    mock_local.stop.return_value = True
+    alert_mgr.local_siren = mock_local
+
+    alert_mgr.config.set_enabled(True)
+    alert_mgr.config.set_external_siren(True)
+    alert_mgr.config.set_local_siren(True)
+
+    res = alert_mgr.handle_gate_api_response(
+        event_id="EVT_BOTH_01",
+        event_type="GATE_OUT",
+        container_number="BOTU1234567",
+        api_result={"passGenerated": False}
+    )
+    assert res['final_status'] == "COMPLETED"
+    assert res['external_siren_status'] == "SUCCESS"
+    assert res['local_siren_status'] == "SUCCESS"
+    mock_relay.turn_on.assert_called_once()
+    mock_local.start.assert_called_once()
+
+    # Emergency stop
+    alert_mgr.stop_siren()
+    mock_relay.turn_off.assert_called()
+    mock_local.stop.assert_called_once()
+
+
+def test_19_all_sirens_disabled_suppression(alert_mgr, mock_relay):
+    """When user turns off both external and local machine siren, no siren fires."""
+    mock_local = MagicMock()
+    alert_mgr.local_siren = mock_local
+
+    alert_mgr.config.set_enabled(True)
+    alert_mgr.config.set_external_siren(False)
+    alert_mgr.config.set_local_siren(False)
+
+    res = alert_mgr.handle_gate_api_response(
+        event_id="EVT_NONE_01",
+        event_type="GATE_OUT",
+        container_number="NONU1234567",
+        api_result={"passGenerated": False}
+    )
+    assert "ALERT SUPPRESSED" in res['final_status']
+    assert res['external_siren_enabled'] is False
+    assert res['local_siren_enabled'] is False
+    mock_relay.turn_on.assert_not_called()
+    mock_local.start.assert_not_called()
+
+
+def test_20_exact_cloud_response_no_pass_triggers_siren(alert_mgr, mock_relay):
+    """Exact Cloud Response from SmartYard API: isGatePassCreated=False, alertStatus=ALERT_NO_GATE_PASS -> Siren ON."""
+    mock_local = MagicMock()
+    alert_mgr.local_siren = mock_local
+    alert_mgr.config.set_enabled(True)
+    alert_mgr.config.set_external_siren(True)
+    alert_mgr.config.set_local_siren(True)
+    alert_mgr.config.siren_duration_seconds = 8.0
+
+    cloud_response = {
+        "visitDatabaseId": "4c1ba7fd-c4d5-4571-8077-158b09c093df",
+        "visitId": "Pune-123463",
+        "eventId": "dd54088e-a725-4c22-8584-d6ceff926a03",
+        "sourceEventId": "AUTO-A2BD31043EB72FB92FD22DBE5789BBEE48ED64C3A205408AC139128F612BA4DB",
+        "eventType": "GATE_OUT",
+        "isGatePassCreated": False,
+        "alertStatus": "ALERT_NO_GATE_PASS",
+        "alertMessage": "Alert: No matching active gate pass found for container(s): TRAI2639461.",
+        "containerStatuses": [
+            {
+                "containerNumber": "TRAI2639461",
+                "isGatePassCreated": False,
+                "gatePassNumber": None,
+                "suggestion": None
+            }
+        ]
+    }
+
+    # Test parser directly
+    status = parse_container_pass_status(cloud_response)
+    assert status == "PASS_NOT_GENERATED"
+
+    # Test full alert manager cycle
+    res = alert_mgr.handle_gate_api_response(
+        event_id=cloud_response["eventId"],
+        event_type=cloud_response["eventType"],
+        container_number="TRAI2639461",
+        api_result=cloud_response
+    )
+
+    assert res['backend_pass_status'] in ("ALERT_NO_GATE_PASS", "PASS NOT GENERATED")
+    assert res['final_status'] == "COMPLETED"
+    assert res['reason'] == "Alert: No matching active gate pass found for container(s): TRAI2639461."
+    assert res['external_siren_status'] == "SUCCESS"
+    assert res['local_siren_status'] == "SUCCESS"
+    mock_relay.turn_on.assert_called_once()
+    mock_local.start.assert_called_once()
+
+
+def test_21_exact_cloud_response_pass_created_siren_off(alert_mgr, mock_relay):
+    """Exact Cloud Response: isGatePassCreated=True -> Siren OFF."""
+    mock_local = MagicMock()
+    alert_mgr.local_siren = mock_local
+    alert_mgr.config.set_enabled(True)
+    alert_mgr.config.set_external_siren(True)
+    alert_mgr.config.set_local_siren(True)
+
+    cloud_response = {
+        "visitDatabaseId": "4c1ba7fd-c4d5-4571-8077-158b09c093df",
+        "visitId": "Pune-123463",
+        "eventId": "dd54088e-a725-4c22-8584-d6ceff926a04",
+        "sourceEventId": "AUTO-A2BD31043EB72FB92FD22DBE5789BBEE48ED64C3A205408AC139128F612BA4DC",
+        "eventType": "GATE_OUT",
+        "isGatePassCreated": True,
+        "alertStatus": None,
+        "alertMessage": "Gate pass verified.",
+        "containerStatuses": [
+            {
+                "containerNumber": "TRAI2639461",
+                "isGatePassCreated": True,
+                "gatePassNumber": "GP-PUNE-98765",
+                "suggestion": None
+            }
+        ]
+    }
+
+    status = parse_container_pass_status(cloud_response)
+    assert status == "PASS_GENERATED"
+
+    res = alert_mgr.handle_gate_api_response(
+        event_id=cloud_response["eventId"],
+        event_type=cloud_response["eventType"],
+        container_number="TRAI2639461",
+        api_result=cloud_response
+    )
+
+    assert res['backend_pass_status'] in ("GATE_PASS_CREATED", "PASS GENERATED")
+    assert res['final_status'] == "NO ALERT"
+    assert res['reason'] == "Gate pass verified."
+    mock_relay.turn_on.assert_not_called()
+    mock_local.start.assert_not_called()
+
+
+def test_22_exact_cloud_response_gate_in_siren_off(alert_mgr, mock_relay):
+    """GATE_IN event with isGatePassCreated=False -> No siren (GATE_IN never triggers siren)."""
+    mock_local = MagicMock()
+    alert_mgr.local_siren = mock_local
+    alert_mgr.config.set_enabled(True)
+
+    cloud_response = {
+        "visitDatabaseId": "4c1ba7fd-c4d5-4571-8077-158b09c093df",
+        "visitId": "Pune-123463",
+        "eventId": "dd54088e-a725-4c22-8584-d6ceff926a05",
+        "eventType": "GATE_IN",
+        "isGatePassCreated": False,
+        "alertStatus": "ALERT_NO_GATE_PASS"
+    }
+
+    res = alert_mgr.handle_gate_api_response(
+        event_id=cloud_response["eventId"],
+        event_type=cloud_response["eventType"],
+        container_number="TRAI2639461",
+        api_result=cloud_response
+    )
+
+    assert res['final_status'] == "NO ALERT (GATE_IN)"
+    assert "Gate-In" in res['reason']
+    mock_relay.turn_on.assert_not_called()
+    mock_local.start.assert_not_called()
+

@@ -25,8 +25,8 @@ export class AppComponent {
   alertBusy = signal(false);
   cameras = signal<Camera[]>([]);
   cameraSources = signal<CameraSource[]>([]);
-  discovery = signal({state: 'WAITING', found: 0, message: 'Waiting for camera discovery'});
-  page = signal<EventPage>({items: [], total: 0, limit: 25, offset: 0});
+  discovery = signal({ state: 'WAITING', found: 0, message: 'Waiting for camera discovery' });
+  page = signal<EventPage>({ items: [], total: 0, limit: 25, offset: 0 });
   health = signal<Health | null>(null);
   metrics = signal<Metrics | null>(null);
   detail = signal<EventDetail | null>(null);
@@ -57,6 +57,22 @@ export class AppComponent {
     this.syncFromHash();
     window.addEventListener('hashchange', () => this.syncFromHash());
 
+    const unlockAudio = () => {
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx && !this.audioCtx) {
+          this.audioCtx = new AudioCtx();
+        }
+        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+          this.audioCtx.resume();
+        }
+      } catch {
+        // Ignored
+      }
+    };
+    window.addEventListener('click', unlockAudio);
+    window.addEventListener('keydown', unlockAudio);
+
     // SQL failures must not hide camera slots, upload controls or machine health.
     merge(timer(0, 2500), this.refresh).pipe(
       exhaustMap(() => forkJoin({
@@ -78,7 +94,16 @@ export class AppComponent {
       if (!this.selectedCalibrationCameraId() && data.cameras.length) this.selectedCalibrationCameraId.set(data.cameras[0].id);
       this.discovery.set(data.discovery);
       this.cloudSync.set(data.cloudSync || data.health?.cloud_sync || null);
-      if (data.outGateAlert) this.outGateAlert.set(data.outGateAlert);
+      if (data.outGateAlert) {
+        this.outGateAlert.set(data.outGateAlert);
+        if (data.outGateAlert.is_siren_active && data.outGateAlert.local_siren_enabled) {
+          if (!this.sirenInterval) {
+            this.playBrowserSiren(8.0);
+          }
+        } else if (!data.outGateAlert.is_siren_active && this.sirenInterval) {
+          this.stopBrowserSiren();
+        }
+      }
       if (data.alerts && data.alerts.length > 0) {
         this.alerts.set(data.alerts);
         const top = data.alerts[0];
@@ -135,24 +160,109 @@ export class AppComponent {
     }
   }
 
+  private sirenOsc: any = null;
+  private sirenGain: any = null;
+  private sirenInterval: any = null;
+
+  playBrowserSiren(durationSec: number = 8.0) {
+    try {
+      this.stopBrowserSiren();
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioContextClass) return;
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioContextClass();
+      }
+      if (this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume();
+      }
+      const osc = this.audioCtx.createOscillator();
+      const gain = this.audioCtx.createGain();
+      osc.type = 'sawtooth';
+      gain.gain.setValueAtTime(0.3, this.audioCtx.currentTime);
+      osc.connect(gain);
+      gain.connect(this.audioCtx.destination);
+      osc.start();
+      this.sirenOsc = osc;
+      this.sirenGain = gain;
+
+      let high = false;
+      this.sirenInterval = setInterval(() => {
+        if (!this.audioCtx || !this.sirenOsc) return;
+        const now = this.audioCtx.currentTime;
+        high = !high;
+        this.sirenOsc.frequency.cancelScheduledValues(now);
+        this.sirenOsc.frequency.exponentialRampToValueAtTime(high ? 1350 : 750, now + 0.18);
+      }, 200);
+
+      setTimeout(() => this.stopBrowserSiren(), durationSec * 1000);
+    } catch (e) {
+      console.warn('Browser audio error:', e);
+    }
+  }
+
+  stopBrowserSiren() {
+    if (this.sirenInterval) {
+      clearInterval(this.sirenInterval);
+      this.sirenInterval = null;
+    }
+    if (this.sirenOsc) {
+      try { this.sirenOsc.stop(); this.sirenOsc.disconnect(); } catch { }
+      this.sirenOsc = null;
+    }
+    if (this.sirenGain) {
+      try { this.sirenGain.disconnect(); } catch { }
+      this.sirenGain = null;
+    }
+  }
+
   toggleAlertMaster(enabled: boolean) {
     this.alertBusy.set(true);
-    this.api.toggleOutGateAlert(enabled).subscribe({
+    this.api.toggleOutGateAlert({ enabled }).subscribe({
       next: (res) => {
         this.outGateAlert.set(res);
         this.alertBusy.set(false);
         this.notice.set(enabled ? 'Out-Gate Alert system ENABLED' : 'Out-Gate Alert system DISABLED');
+        if (!enabled) this.stopBrowserSiren();
       },
       error: () => this.alertBusy.set(false)
     });
   }
 
-  testAlertSiren() {
+  toggleExternalSiren(enabled: boolean) {
     this.alertBusy.set(true);
-    this.api.testOutGateAlert(8.0).subscribe({
+    this.api.toggleOutGateAlert({ external_siren_enabled: enabled }).subscribe({
+      next: (res) => {
+        this.outGateAlert.set(res);
+        this.alertBusy.set(false);
+        this.notice.set(enabled ? 'External Siren ENABLED' : 'External Siren MUTED');
+      },
+      error: () => this.alertBusy.set(false)
+    });
+  }
+
+  toggleLocalSiren(enabled: boolean) {
+    this.alertBusy.set(true);
+    this.api.toggleOutGateAlert({ local_siren_enabled: enabled }).subscribe({
+      next: (res) => {
+        this.outGateAlert.set(res);
+        this.alertBusy.set(false);
+        this.notice.set(enabled ? 'Local Machine Siren ENABLED' : 'Local Machine Siren MUTED');
+        if (!enabled) this.stopBrowserSiren();
+      },
+      error: () => this.alertBusy.set(false)
+    });
+  }
+
+  testAlertSiren(target: string = 'all') {
+    this.alertBusy.set(true);
+    this.api.testOutGateAlert(8.0, target).subscribe({
       next: () => {
         this.alertBusy.set(false);
-        this.notice.set('External siren activated for 8-second test');
+        const label = target === 'all' ? 'All Sirens (External & Local)' : (target === 'local' ? 'Local Machine Siren' : 'External Siren');
+        this.notice.set(`${label} activated for 8-second test`);
+        if (target === 'all' || target === 'local') {
+          this.playBrowserSiren(8.0);
+        }
         this.refresh.next();
       },
       error: () => this.alertBusy.set(false)
@@ -160,9 +270,19 @@ export class AppComponent {
   }
 
   stopAlertSiren() {
+    this.stopBrowserSiren();
     this.api.stopOutGateAlert().subscribe({
       next: () => {
-        this.notice.set('External siren stopped');
+        this.notice.set('All sirens stopped (External & Local Machine)');
+        this.refresh.next();
+      }
+    });
+  }
+
+  clearAlertHistory() {
+    this.api.clearOutGateAlertLogs().subscribe({
+      next: () => {
+        this.notice.set('Alert history logs cleared.');
         this.refresh.next();
       }
     });
@@ -170,7 +290,7 @@ export class AppComponent {
 
   filter() { this.offset = 0; this.refresh.next(); }
   movePage(delta: number) { this.offset = Math.max(0, this.offset + delta); this.refresh.next(); }
-  
+
   select(id: string) {
     this.api.event(id).pipe(takeUntilDestroyed(this.destroy)).subscribe({
       next: d => {
@@ -187,33 +307,33 @@ export class AppComponent {
     window.location.hash = 'events';
   }
 
-  uploadVideo({id, file, syncLane}: {id: string; file: File; syncLane?: boolean}) {
+  uploadVideo({ id, file, syncLane }: { id: string; file: File; syncLane?: boolean }) {
     if (this.uploads()[id]?.busy) return;
     const maximum = this.health()?.max_upload_mb ?? 2048;
     if (!/\.(mp4|avi|mov|mkv|webm|m4v)$/i.test(file.name) || file.size > maximum * 1024 * 1024) {
-      this.setUpload(id, {busy: false, progress: 0, error: true, message: `Choose a supported video smaller than ${maximum} MB.`}); return;
+      this.setUpload(id, { busy: false, progress: 0, error: true, message: `Choose a supported video smaller than ${maximum} MB.` }); return;
     }
-    this.setUpload(id, {busy: true, progress: 0, error: false, message: syncLane ? 'Syncing video to all cameras in lane…' : 'Uploading video…'});
+    this.setUpload(id, { busy: true, progress: 0, error: false, message: syncLane ? 'Syncing video to all cameras in lane…' : 'Uploading video…' });
     this.api.uploadVideo(id, file, !!syncLane).pipe(takeUntilDestroyed(this.destroy)).subscribe({
       next: event => {
         if (event.type === HttpEventType.UploadProgress) {
           const progress = Math.round(100 * event.loaded / (event.total || file.size));
-          this.setUpload(id, {busy: true, progress, error: false, message: progress === 100 ? 'Configuring cameras…' : `Uploading ${progress}%`});
+          this.setUpload(id, { busy: true, progress, error: false, message: progress === 100 ? 'Configuring cameras…' : `Uploading ${progress}%` });
         } else if (event.type === HttpEventType.Response) {
-          this.setUpload(id, {busy: false, progress: 100, error: false, message: syncLane ? 'All lane cameras configured! Press Play to start.' : 'Ready. Press Play to begin.'});
+          this.setUpload(id, { busy: false, progress: 100, error: false, message: syncLane ? 'All lane cameras configured! Press Play to start.' : 'Ready. Press Play to begin.' });
           this.notice.set(syncLane ? 'Video synchronized to all lane cameras.' : 'Video uploaded.');
           this.refresh.next();
         }
       },
-      error: (error: HttpErrorResponse) => this.setUpload(id, {busy: false, progress: 0, error: true, message: this.errorMessage(error, 'Upload failed. Please try again.')})
+      error: (error: HttpErrorResponse) => this.setUpload(id, { busy: false, progress: 0, error: true, message: this.errorMessage(error, 'Upload failed. Please try again.') })
     });
   }
-  playback({id, action}: {id: string; action: PlaybackAction}) {
+  playback({ id, action }: { id: string; action: PlaybackAction }) {
     if (this.controlsBusy()[id]) return;
-    this.controlsBusy.update(value => ({...value, [id]: true}));
+    this.controlsBusy.update(value => ({ ...value, [id]: true }));
     this.api.playback(id, action).pipe(takeUntilDestroyed(this.destroy)).subscribe({
-      next: () => { this.controlsBusy.update(value => ({...value, [id]: false})); this.refresh.next(); },
-      error: (error: HttpErrorResponse) => { this.controlsBusy.update(value => ({...value, [id]: false})); this.notice.set(this.errorMessage(error, 'Playback control failed.')); }
+      next: () => { this.controlsBusy.update(value => ({ ...value, [id]: false })); this.refresh.next(); },
+      error: (error: HttpErrorResponse) => { this.controlsBusy.update(value => ({ ...value, [id]: false })); this.notice.set(this.errorMessage(error, 'Playback control failed.')); }
     });
   }
   lanePlayback(gateId: string, action: PlaybackAction) {
@@ -222,12 +342,12 @@ export class AppComponent {
       error: (error: HttpErrorResponse) => this.notice.set(this.errorMessage(error, 'Lane playback failed.'))
     });
   }
-  selectCamera({id, sourceId}: {id: string; sourceId: string}) {
+  selectCamera({ id, sourceId }: { id: string; sourceId: string }) {
     if (!sourceId || this.controlsBusy()[id]) return;
-    this.controlsBusy.update(value => ({...value, [id]: true}));
+    this.controlsBusy.update(value => ({ ...value, [id]: true }));
     this.api.selectCamera(id, sourceId).pipe(takeUntilDestroyed(this.destroy)).subscribe({
-      next: () => { this.controlsBusy.update(value => ({...value, [id]: false})); this.notice.set('Camera source switched.'); this.refresh.next(); },
-      error: (error: HttpErrorResponse) => { this.controlsBusy.update(value => ({...value, [id]: false})); this.notice.set(this.errorMessage(error, 'Camera could not be selected.')); this.refresh.next(); }
+      next: () => { this.controlsBusy.update(value => ({ ...value, [id]: false })); this.notice.set('Camera source switched.'); this.refresh.next(); },
+      error: (error: HttpErrorResponse) => { this.controlsBusy.update(value => ({ ...value, [id]: false })); this.notice.set(this.errorMessage(error, 'Camera could not be selected.')); this.refresh.next(); }
     });
   }
 
@@ -235,14 +355,16 @@ export class AppComponent {
     const camera = this.calibrationCamera();
     if (!camera) return;
     this.api.saveCalibration(camera.id, value).pipe(takeUntilDestroyed(this.destroy)).subscribe({
-      next: saved => { this.cameras.update(items => items.map(item => item.id === camera.id ? {...item, calibration: saved, occupancy: item.occupancy} : item)); this.notice.set(`Lane calibration saved for ${camera.name}.`); this.refresh.next(); },
+      next: saved => { this.cameras.update(items => items.map(item => item.id === camera.id ? { ...item, calibration: saved, occupancy: item.occupancy } : item)); this.notice.set(`Lane calibration saved for ${camera.name}.`); this.refresh.next(); },
       error: () => this.notice.set('Lane calibration could not be saved.')
     });
   }
   playAll() {
-    this.api.playAll().pipe(takeUntilDestroyed(this.destroy)).subscribe({next: value => {
-      this.notice.set(`Started ${value.results.filter(r => r.success).length} video inputs.`); this.refresh.next();
-    }, error: () => this.notice.set('Could not start the video inputs.')});
+    this.api.playAll().pipe(takeUntilDestroyed(this.destroy)).subscribe({
+      next: value => {
+        this.notice.set(`Started ${value.results.filter(r => r.success).length} video inputs.`); this.refresh.next();
+      }, error: () => this.notice.set('Could not start the video inputs.')
+    });
   }
   rescan() {
     this.api.rescan().pipe(takeUntilDestroyed(this.destroy)).subscribe({
@@ -250,18 +372,20 @@ export class AppComponent {
       error: () => this.notice.set('Could not request camera search.')
     });
   }
-  setCameraRole({id, role, direction}: {id: string; role: string; direction: string}) {
+  setCameraRole({ id, role, direction }: { id: string; role: string; direction: string }) {
     if (this.controlsBusy()[id]) return;
-    this.controlsBusy.update(v => ({...v, [id]: true}));
+    this.controlsBusy.update(v => ({ ...v, [id]: true }));
     this.api.cameraRole(id, role, direction).pipe(takeUntilDestroyed(this.destroy)).subscribe({
-      next: () => { this.controlsBusy.update(v => ({...v, [id]: false})); this.refresh.next(); },
-      error: (e: HttpErrorResponse) => { this.controlsBusy.update(v => ({...v, [id]: false})); this.notice.set(this.errorMessage(e, 'Could not save camera role.')); }
+      next: () => { this.controlsBusy.update(v => ({ ...v, [id]: false })); this.refresh.next(); },
+      error: (e: HttpErrorResponse) => { this.controlsBusy.update(v => ({ ...v, [id]: false })); this.notice.set(this.errorMessage(e, 'Could not save camera role.')); }
     });
   }
   startProcessing() {
-    this.api.startProcessing().pipe(takeUntilDestroyed(this.destroy)).subscribe({next: () => {
-      this.notice.set('Loading the configured detection and OCR models…'); this.refresh.next();
-    }, error: (error: HttpErrorResponse) => this.notice.set(this.errorMessage(error, 'AI processing could not start.'))});
+    this.api.startProcessing().pipe(takeUntilDestroyed(this.destroy)).subscribe({
+      next: () => {
+        this.notice.set('Loading the configured detection and OCR models…'); this.refresh.next();
+      }, error: (error: HttpErrorResponse) => this.notice.set(this.errorMessage(error, 'AI processing could not start.'))
+    });
   }
 
   playBuzzerSound() {
@@ -320,7 +444,7 @@ export class AppComponent {
     });
   }
 
-  private setUpload(id: string, state: UploadState) { this.uploads.update(value => ({...value, [id]: state})); }
+  private setUpload(id: string, state: UploadState) { this.uploads.update(value => ({ ...value, [id]: state })); }
   private errorMessage(error: HttpErrorResponse, fallback: string) { return typeof error.error?.detail === 'string' ? error.error.detail : fallback; }
 
   retrySync() {
@@ -343,5 +467,17 @@ export class AppComponent {
   cloudFailureCount() {
     const counts = this.cloudSync()?.delivery_counts;
     return (counts?.['REJECTED'] || 0) + (counts?.['BLOCKED'] || 0) + (counts?.['CONFLICT'] || 0);
+  }
+
+  isPassOk(status: string | undefined): boolean {
+    if (!status) return false;
+    const s = status.toUpperCase();
+    return (s.includes('GENERATED') || s.includes('CREATED') || s.includes('VALID') || s.includes('APPROVED')) && !s.includes('NOT') && !s.includes('NO');
+  }
+
+  isPassBad(status: string | undefined): boolean {
+    if (!status) return false;
+    const s = status.toUpperCase();
+    return s.includes('NOT') || s.includes('NO_GATE_PASS') || s.includes('NO_PASS') || s.includes('ALERT_NO') || s.includes('REJECTED') || s.includes('BLOCKED');
   }
 }

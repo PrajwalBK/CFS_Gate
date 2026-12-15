@@ -27,9 +27,8 @@ import numpy as np
 
 from app.domain import Detection, OCRRead, Validation
 from app.ocr.consensus import CharacterConsensus
-from app.ocr.validator import is_valid_iso_6346, recover_visual_confusion, recover_zero_o_confusion
+from app.ocr.validator import is_valid_iso_6346, recover_visual_confusion, recover_zero_o_confusion, recover_boxed_check_digit, ContainerValidator
 from app.ocr.fast_selector import FastFrameSelector
-from app.ocr.validator import ContainerValidator, recover_zero_o_confusion
 
 log = logging.getLogger('gate.passage_session')
 
@@ -110,17 +109,17 @@ def evaluate_frame_quality(image: np.ndarray, detections: list[Any] = (), camera
             is_clipped = (bbox[0] < 5 or bbox[1] < 5 or bbox[2] > (w - 5) or bbox[3] > (h - 5))
 
             if cname == 'container':
-                # Well-framed container occupying >= 2% of frame area (captures approaching and distant containers)
-                if area_ratio >= 0.02 and bw >= 45.0 and bh >= 30.0:
+                # Well-framed container occupying >= 0.5% of frame area (captures approaching and distant containers)
+                if area_ratio >= 0.005 and bw >= 35.0 and bh >= 25.0:
                     c_val = 120.0 * conf * min(1.0, area_ratio * 3.0)
                     if is_clipped and area_ratio < 0.15:
                         c_val *= 0.70  # Edge-clipped sliver penalty
                         has_occlusion_penalty = True
                     container_score = max(container_score, c_val)
 
-                    # Bounding box aspect ratio quality (containers typically 0.8 to 4.5 aspect ratio)
+                    # Bounding box aspect ratio quality (containers typically 0.2 to 4.5 aspect ratio)
                     aspect = bw / max(1.0, bh)
-                    if 0.7 <= aspect <= 4.5:
+                    if 0.2 <= aspect <= 4.5:
                         bbox_quality_score = max(bbox_quality_score, 25.0 * conf)
             elif cname == 'container_number':
                 if bw >= 35.0 and bh >= 10.0:
@@ -335,9 +334,31 @@ class ContainerPassageSession:
                 self.captured_frames[camera_id] = buf[:self.target_frames_per_camera]
 
             if ocr_read:
+                if isinstance(ocr_read, Validation) and not getattr(ocr_read, 'camera_id', None):
+                    from dataclasses import replace as _dc_replace
+                    ocr_read = _dc_replace(ocr_read, camera_id=camera_id)
                 self._add_ocr_candidate_unlocked(ocr_read)
 
             return cand
+
+    def is_cross_camera_verified(self) -> bool:
+        """
+        True only when the confirmed container number has been corroborated by
+        at least 2 distinct cameras OR at least 3 high-confidence (>=0.85) frames
+        with zero identity conflict. Prevents premature single-camera lock-in.
+        """
+        with self._lock:
+            if not self.confirmed_container_number or self.identity_conflict:
+                return False
+            matching = [
+                c for c in self.ocr_candidates
+                if c and c.valid_check_digit and c.normalized_text == self.confirmed_container_number
+            ]
+            cams = {getattr(c, 'camera_id', None) for c in matching if getattr(c, 'camera_id', None)}
+            if len(cams) >= 2:
+                return True
+            high_conf_reads = [c for c in matching if float(getattr(c, 'confidence', 0.0) or 0.0) >= 0.85]
+            return len(high_conf_reads) >= 3
 
     def add_ocr_candidate(self, read: Any):
         with self._lock:
@@ -360,8 +381,16 @@ class ContainerPassageSession:
 
         if not val.valid_check_digit:
             raw_t = str(getattr(read, 'raw_text', '') or getattr(val, 'raw_text', '') or getattr(val, 'normalized_text', ''))
+            crop = getattr(read, 'crop', None)
             if raw_t:
-                recovered = recover_visual_confusion(raw_t) or recover_zero_o_confusion(raw_t)
+                recovered = None
+                if crop is not None:
+                    try:
+                        recovered = recover_boxed_check_digit(crop, raw_t)
+                    except Exception:
+                        pass
+                if not recovered or recovered == raw_t:
+                    recovered = recover_visual_confusion(raw_t) or recover_zero_o_confusion(raw_t)
                 if recovered and recovered != raw_t:
                     val = validator.validate(OCRRead(raw_text=recovered, confidence=getattr(val, 'confidence', 0.8)))
 
@@ -451,10 +480,11 @@ class ContainerPassageSession:
                             if txt and len(txt) == 11 and is_distinct_container(self.confirmed_container_number, txt):
                                 continue
 
-                        # Strict temporal proximity to confirmed container observations
+                        # Strict temporal proximity to confirmed container observations (within vehicle transit window)
+                        min_dt = 0.0
                         if confirmed_times and getattr(f, 'timestamp', None):
                             min_dt = min(abs((f.timestamp - ct).total_seconds()) for ct in confirmed_times)
-                            if min_dt > 25.0:
+                            if min_dt > 12.0:
                                 continue
 
                         # Strict temporal coherence: allow full multi-camera transit/dwell window
@@ -469,6 +499,7 @@ class ContainerPassageSession:
                         if primary_c and cam_id == primary_c:
                             if self.track_id is not None and getattr(f, 'track_id', None) is not None and f.track_id != self.track_id:
                                 continue
+                        f._transit_min_dt = min_dt
                         valid_frames.append(f)
                     if valid_frames:
                         def _frame_sort_key(f):
@@ -485,12 +516,14 @@ class ContainerPassageSession:
                                         cntr_area = max(cntr_area, area)
                             # Significant container presence in frame (area >= 30,000 px)
                             has_prominent_body = 1 if cntr_area >= 30000.0 else 0
-                            return (matches_id, has_prominent_body, has_cntr, cntr_area, f.quality_score)
+                            # Temporal proximity bonus: prefer frames closest to the confirmed transit moment
+                            time_score = -float(getattr(f, '_transit_min_dt', 0.0))
+                            return (matches_id, has_prominent_body, has_cntr, cntr_area, time_score, f.quality_score)
 
                         best = max(valid_frames, key=_frame_sort_key)
                         if best.quality_score > 0.0:
                             has_container = any(
-                                getattr(d, 'class_name', '').lower() in ('container', 'cointainer', 'container_object', 'container_number', 'iso_code')
+                                getattr(d, 'class_name', '').lower() in ('container', 'cointainer', 'container_object')
                                 for d in (best.detections or [])
                             )
                             if has_container:
@@ -530,6 +563,19 @@ class ContainerPassageSession:
                             except Exception:
                                 pass
                         return (norm, iso, conf)
+                    elif not best_read.valid_check_digit and len(norm) == 11:
+                        # Attempt visual confusion and zero/O substitution recovery
+                        rec_norm = recover_visual_confusion(norm) or recover_zero_o_confusion(norm)
+                        if rec_norm and is_valid_iso_6346(rec_norm):
+                            val = ContainerValidator().validate(OCRRead(rec_norm, getattr(best_read, 'confidence', 0.8)))
+                            iso = (val.size_type if val else None) or self.confirmed_iso_code
+                            conf = max(getattr(best_read, 'confidence', 0.8), self.confirmed_confidence)
+                            if self.evidence_manager:
+                                try:
+                                    self.evidence_manager.update_container_number(self.event_id, rec_norm)
+                                except Exception:
+                                    pass
+                            return (rec_norm, iso, conf)
 
             if self.identity_conflict:
                 return (None, self.confirmed_iso_code, 0.0)
@@ -562,7 +608,11 @@ class ContainerPassageSession:
             # Never chop an actively visible/dwelling vehicle into multiple sessions!
             total_duration = abs((now - self.created_at).total_seconds())
             idle_seconds = abs((now - self.last_seen).total_seconds())
-            cross_window = max(getattr(self, 'cross_camera_window', 12.0), 5.0)
+            cross_window = max(getattr(self, 'cross_camera_window', gate_clear_seconds), gate_clear_seconds)
+
+            # Fast path: container number is already confirmed and lane has cleared / vehicle is idle
+            if self.confirmed_container_number and (self.clear_since is not None or idle_seconds >= gate_clear_seconds):
+                return True
 
             # Zone clearance: all cameras on lane confirmed vehicle cleared
             if self.clear_since is not None:
@@ -571,7 +621,8 @@ class ContainerPassageSession:
                     return True
 
             if all_cams_captured:
-                if idle_seconds >= max(1.5, gate_clear_seconds):
+                min_idle = max(gate_clear_seconds, 3.0) if not self.confirmed_container_number else max(1.0, gate_clear_seconds)
+                if idle_seconds >= min_idle:
                     return True
                 return False
 
@@ -580,7 +631,7 @@ class ContainerPassageSession:
                 return True
 
             # If session duration exceeds max_session_seconds, only finalize if idle or cleared
-            if total_duration >= getattr(self, 'max_session_seconds', 45.0) and (self.clear_since is not None or idle_seconds >= 3.0):
+            if total_duration >= getattr(self, 'max_session_seconds', 45.0) and (self.clear_since is not None or idle_seconds >= 2.0):
                 return True
 
             return False
@@ -625,10 +676,11 @@ class PassageSessionManager:
                 # Check if this incoming frame represents a NEW physical container:
                 # 1. Camera track change: If this specific camera already saw a different track ID
                 #    A new track signals a new container ONLY IF:
-                #    - The lane has explicitly cleared (session.clear_since is set for >= 2.0s), OR
-                #    - The session has been idle without frames for at least 8.0s, OR
+                #    - The lane has explicitly cleared (session.clear_since is set for >= 1.5s), OR
+                #    - The session has been idle without frames on any camera for at least 6.0s, OR
                 #    - Minimum physical vehicle headway (duration >= 20.0s) has passed and lane cleared/idle.
-                #    Tracker ID shifts during active continuous transit (while vehicle is passing) are common ByteTrack jitter and must NOT prematurely chop the session!
+                #    Tracker ID shifts during active continuous transit (while vehicle is passing across cameras)
+                #    are common ByteTrack jitter and camera transitions and must NOT prematurely chop the session!
                 new_track_on_camera = False
                 if camera_id and track_id is not None:
                     seen_tracks = session.tracks_by_camera.get(camera_id, set())
@@ -638,8 +690,8 @@ class PassageSessionManager:
                         all_cams_captured = bool(session.cameras) and all(bool(session.captured_frames.get(c)) for c in session.cameras)
                         has_ocr = bool(session.confirmed_container_number or (session.ocr_candidates and any(c.valid_check_digit for c in session.ocr_candidates)))
                         if (session.clear_since is not None and abs((timestamp - session.clear_since).total_seconds()) >= 1.0) or \
-                           (idle_from_last >= 1.5 and track_id != getattr(session, 'track_id', None)) or \
-                           (idle_from_last >= 8.0):
+                           (idle_from_last >= 6.0) or \
+                           (all_cams_captured and has_ocr and session.cameras and camera_id == session.cameras[0]):
                             new_track_on_camera = True
                         else:
                             session.record_camera_track(camera_id, track_id)
@@ -647,11 +699,9 @@ class PassageSessionManager:
                 # 2. Track ID change on session
                 new_session_track = False
                 if not camera_id and track_id is not None and session.track_id is not None and track_id != session.track_id:
-                    duration = abs((timestamp - session.created_at).total_seconds())
                     idle_from_last = abs((timestamp - session.last_seen).total_seconds())
-                    if (session.clear_since is not None and abs((timestamp - session.clear_since).total_seconds()) >= 1.0) or \
-                       (idle_from_last >= 1.5) or \
-                       (idle_from_last >= 8.0):
+                    if (session.clear_since is not None and abs((timestamp - session.clear_since).total_seconds()) >= 1.5) or \
+                       (idle_from_last >= 6.0):
                         new_session_track = True
 
                 # 3. Session clearance timeout
@@ -821,6 +871,11 @@ class PassageSessionManager:
                 if not session and self.outbox:
                     session = self.outbox.get(event_id)
             if session:
+                if proof_job and read and isinstance(read, Validation) and not getattr(read, 'camera_id', None):
+                    from dataclasses import replace as _dc_replace
+                    cam_id_src = getattr(getattr(proof_job, 'frame', None), 'camera_id', None) or getattr(getattr(proof_job, 'detection', None), 'camera_id', None)
+                    if cam_id_src:
+                        read = _dc_replace(read, camera_id=cam_id_src)
                 session.add_ocr_candidate(read)
                 if proof_job and read:
                     frame = proof_job.frame

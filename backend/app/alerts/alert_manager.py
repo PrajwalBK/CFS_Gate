@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from app.alerts.alert_config import get_alert_config, AlertConfig
 from app.alerts.usb_relay_controller import get_relay_controller, USBRelayController
+from app.alerts.local_siren_controller import get_local_siren_controller, LocalSirenController
 
 log = logging.getLogger('gate.alerts.manager')
 
@@ -35,41 +36,46 @@ def parse_container_pass_status(api_result: Any, raw_response: Optional[Dict[str
 
     # 1. Inspect HTTP Success Responses (200, 201)
     if resp_obj:
-        # Check top-level boolean fields
-        for bool_key in ('passGenerated', 'isPassGenerated', 'pass_generated', 'hasPass', 'containerPassGenerated', 'gatePassGenerated'):
-            if bool_key in resp_obj:
-                val = resp_obj[bool_key]
-                if val is True:
-                    return 'PASS_GENERATED'
-                if val is False:
+        # Check explicit alertStatus field (e.g. "ALERT_NO_GATE_PASS")
+        for alert_key in ('alertStatus', 'alert_status'):
+            if alert_key in resp_obj and isinstance(resp_obj[alert_key], str):
+                asu = resp_obj[alert_key].strip().upper()
+                if any(flag in asu for flag in ('ALERT_NO_GATE_PASS', 'NO_GATE_PASS', 'NO_PASS', 'NOT_GENERATED')):
                     return 'PASS_NOT_GENERATED'
 
-        # Check top-level string status fields
-        for str_key in ('passStatus', 'pass_status', 'containerPassStatus', 'gatePassStatus', 'passState', 'status'):
-            if str_key in resp_obj and isinstance(resp_obj[str_key], str):
-                v_upper = resp_obj[str_key].strip().upper()
-                if v_upper in ('GENERATED', 'PASS_GENERATED', 'APPROVED', 'VALID', 'ACTIVE', 'ALLOWED', 'SUCCESS'):
-                    return 'PASS_GENERATED'
-                if v_upper in ('NOT_GENERATED', 'PASS_NOT_GENERATED', 'NOT_FOUND', 'EXPIRED', 'REJECTED', 'BLOCKED', 'DENIED', 'NO_PASS'):
+        # Check alertMessage / alert_message
+        for msg_key in ('alertMessage', 'alert_message', 'message'):
+            if msg_key in resp_obj and isinstance(resp_obj[msg_key], str):
+                msgu = resp_obj[msg_key].strip().lower()
+                if any(phrase in msgu for phrase in ('no matching active gate pass', 'no gate pass found', 'pass not generated', 'gate pass not generated')):
                     return 'PASS_NOT_GENERATED'
 
-        # Check nested containers list (e.g. Containers: [{passGenerated: false, ...}])
-        containers = resp_obj.get('containers') or resp_obj.get('Containers')
+        # Check nested containers list (containerStatuses, containers, Containers)
+        containers = (
+            resp_obj.get('containerStatuses') or
+            resp_obj.get('container_statuses') or
+            resp_obj.get('containers') or
+            resp_obj.get('Containers')
+        )
         if isinstance(containers, list) and containers:
             any_not_generated = False
             all_generated = True
             for c in containers:
                 if isinstance(c, dict):
-                    c_pass_gen = c.get('passGenerated') if 'passGenerated' in c else c.get('isPassGenerated')
+                    c_pass_gen = None
+                    for k in ('isGatePassCreated', 'is_gate_pass_created', 'gatePassCreated', 'passGenerated', 'isPassGenerated', 'pass_generated'):
+                        if k in c and c[k] is not None:
+                            c_pass_gen = c[k]
+                            break
                     if c_pass_gen is False:
                         any_not_generated = True
                     elif c_pass_gen is True:
                         pass
                     else:
-                        c_status = str(c.get('passStatus') or c.get('status') or '').strip().upper()
-                        if c_status in ('NOT_GENERATED', 'PASS_NOT_GENERATED', 'REJECTED', 'BLOCKED'):
+                        c_status = str(c.get('passStatus') or c.get('status') or c.get('alertStatus') or '').strip().upper()
+                        if any(flag in c_status for flag in ('NOT_GENERATED', 'PASS_NOT_GENERATED', 'REJECTED', 'BLOCKED', 'NO_PASS', 'ALERT_NO_GATE_PASS')):
                             any_not_generated = True
-                        elif c_status not in ('GENERATED', 'PASS_GENERATED', 'APPROVED', 'VALID'):
+                        elif c_status not in ('GENERATED', 'PASS_GENERATED', 'APPROVED', 'VALID', 'SUCCESS'):
                             all_generated = False
                 else:
                     all_generated = False
@@ -79,22 +85,47 @@ def parse_container_pass_status(api_result: Any, raw_response: Optional[Dict[str
             if all_generated and containers:
                 return 'PASS_GENERATED'
 
+        # Check top-level boolean fields
+        for bool_key in (
+            'isGatePassCreated', 'is_gate_pass_created', 'gatePassCreated', 'gate_pass_created',
+            'passGenerated', 'isPassGenerated', 'pass_generated', 'hasPass',
+            'containerPassGenerated', 'gatePassGenerated'
+        ):
+            if bool_key in resp_obj and resp_obj[bool_key] is not None:
+                val = resp_obj[bool_key]
+                if val is False:
+                    return 'PASS_NOT_GENERATED'
+                if val is True:
+                    return 'PASS_GENERATED'
+
+        # Check top-level string status fields
+        for str_key in ('passStatus', 'pass_status', 'containerPassStatus', 'gatePassStatus', 'passState', 'status', 'alertStatus', 'alert_status'):
+            if str_key in resp_obj and isinstance(resp_obj[str_key], str):
+                v_upper = resp_obj[str_key].strip().upper()
+                if v_upper in ('GENERATED', 'PASS_GENERATED', 'APPROVED', 'VALID', 'ACTIVE', 'ALLOWED', 'SUCCESS'):
+                    return 'PASS_GENERATED'
+                if v_upper in ('NOT_GENERATED', 'PASS_NOT_GENERATED', 'NOT_FOUND', 'EXPIRED', 'REJECTED', 'BLOCKED', 'DENIED', 'NO_PASS', 'ALERT_NO_GATE_PASS'):
+                    return 'PASS_NOT_GENERATED'
+
         # Check explicit containerPass object
         if 'containerPass' in resp_obj:
             cp = resp_obj['containerPass']
             if cp is None or cp is False:
                 return 'PASS_NOT_GENERATED'
-            if isinstance(cp, dict) and (cp.get('id') or cp.get('passNumber')):
+            if isinstance(cp, dict) and (cp.get('id') or cp.get('passNumber') or cp.get('gatePassNumber')):
                 return 'PASS_GENERATED'
 
-    # 2. Inspect Client Error Responses (HTTP 400, 409, 422) for explicit pass rejection messages
-    if status_code in (400, 409, 422) or raw_text:
+    # 2. Inspect Client Error Responses (HTTP 400, 404, 409, 422) for explicit pass rejection messages
+    if status_code in (400, 404, 409, 422) or raw_text:
         text_lower = raw_text.lower()
         if any(phrase in text_lower for phrase in (
+            'no matching active gate pass',
+            'alert_no_gate_pass',
             'pass not generated',
             'container pass not generated',
             'gate pass not generated',
             'no pass found',
+            'no gate pass',
             'pass missing',
             'pass_not_generated',
             'invalid pass'
@@ -103,6 +134,143 @@ def parse_container_pass_status(api_result: Any, raw_response: Optional[Dict[str
 
     # 3. Default to UNKNOWN for timeouts, network drops, server errors, or ambiguous formats
     return 'UNKNOWN'
+
+
+def extract_pass_reason(api_result: Any, raw_response: Optional[Dict[str, Any]] = None,
+                        pass_status: str = 'UNKNOWN', norm_type: str = 'GATE_OUT') -> str:
+    """
+    Extracts descriptive reason from API result, error details, or event context.
+    Prioritizes explicit alert messages from the cloud API (e.g. alertMessage).
+    """
+    if norm_type in ('GATE_IN', 'ENTRY', 'IN'):
+        return "Gate-In event (siren not required)"
+
+    resp_obj = None
+    if isinstance(api_result, dict):
+        resp_obj = api_result
+    if isinstance(raw_response, dict) and not resp_obj and isinstance(raw_response.get('json'), dict):
+        resp_obj = raw_response.get('json')
+
+    if resp_obj:
+        # 1. Direct alertMessage / alert_message / message
+        for msg_key in ('alertMessage', 'alert_message', 'message', 'error', 'detail'):
+            val = resp_obj.get(msg_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+        # 2. Check containerStatuses / containers
+        containers = (
+            resp_obj.get('containerStatuses') or
+            resp_obj.get('container_statuses') or
+            resp_obj.get('containers') or
+            resp_obj.get('Containers')
+        )
+        if isinstance(containers, list) and containers:
+            for c in containers:
+                if isinstance(c, dict):
+                    if c.get('suggestion'):
+                        return str(c['suggestion']).strip()
+                    if pass_status == 'PASS_GENERATED' and c.get('gatePassNumber'):
+                        return f"Gate Pass verified: {c.get('gatePassNumber')}"
+                    if c.get('isGatePassCreated') is False:
+                        c_num = c.get('containerNumber') or ''
+                        return f"No matching active gate pass found for container(s): {c_num}".strip()
+
+        # 3. Check alertStatus
+        alert_status = resp_obj.get('alertStatus') or resp_obj.get('alert_status')
+        if alert_status == 'ALERT_NO_GATE_PASS':
+            return "No matching active gate pass found on cloud"
+
+        # 4. Check explicit containerPass
+        if 'containerPass' in resp_obj:
+            cp = resp_obj['containerPass']
+            if isinstance(cp, dict) and (cp.get('passNumber') or cp.get('gatePassNumber') or cp.get('id')):
+                num = cp.get('passNumber') or cp.get('gatePassNumber') or cp.get('id')
+                return f"Pass verified (Pass No: {num})"
+
+    # 5. Raw response errors
+    if isinstance(raw_response, dict):
+        code = raw_response.get('status_code')
+        txt = str(raw_response.get('text') or '').strip()
+        if code == 409:
+            return "Conflict: Visit record not found in cloud for Gate-Out"
+        if code == 401:
+            return "Unauthorized: Token expired or rejected by cloud"
+        if code in (500, 502, 503, 504):
+            return f"Server error: Cloud API returned HTTP {code}"
+        if code == 0:
+            return "Cloud API connection timed out or network offline"
+        if txt and len(txt) < 120 and not txt.startswith('{'):
+            return txt
+
+    # 6. Fallback defaults by pass_status
+    if pass_status == 'PASS_NOT_GENERATED':
+        return "No matching active gate pass found"
+    elif pass_status == 'PASS_GENERATED':
+        return "Active Gate Pass verified"
+    else:
+        return "Pass status unconfirmed (offline / timeout / server error)"
+
+
+def extract_backend_pass_status(api_result: Any, raw_response: Optional[Dict[str, Any]] = None,
+                                pass_status: str = 'UNKNOWN') -> str:
+    """
+    Extracts Backend Pass Status directly from the cloud API response fields:
+    - resp_obj.get('alertStatus') -> e.g. "ALERT_NO_GATE_PASS"
+    - resp_obj.get('isGatePassCreated') -> "GATE_PASS_CREATED" (True) or "ALERT_NO_GATE_PASS" (False)
+    - resp_obj.get('passStatus') -> e.g. "GENERATED" / "NOT_GENERATED"
+    Falls back to pass_status standard ("PASS GENERATED" / "PASS NOT GENERATED" / "UNKNOWN / TIMEOUT").
+    """
+    resp_obj = None
+    if isinstance(api_result, dict):
+        resp_obj = api_result
+    if isinstance(raw_response, dict) and not resp_obj and isinstance(raw_response.get('json'), dict):
+        resp_obj = raw_response.get('json')
+
+    if resp_obj:
+        # Priority 1: Explicit alertStatus field from response (e.g. "ALERT_NO_GATE_PASS")
+        for k in ('alertStatus', 'alert_status'):
+            if k in resp_obj and isinstance(resp_obj[k], str) and resp_obj[k].strip():
+                return resp_obj[k].strip().upper()
+
+        # Priority 2: isGatePassCreated boolean from response
+        for k in ('isGatePassCreated', 'is_gate_pass_created', 'gatePassCreated', 'gate_pass_created'):
+            if k in resp_obj and resp_obj[k] is not None:
+                return 'GATE_PASS_CREATED' if resp_obj[k] else 'ALERT_NO_GATE_PASS'
+
+        # Priority 3: Check containerStatuses list
+        containers = resp_obj.get('containerStatuses') or resp_obj.get('container_statuses')
+        if isinstance(containers, list) and containers:
+            for c in containers:
+                if isinstance(c, dict):
+                    if c.get('alertStatus'):
+                        return str(c['alertStatus']).strip().upper()
+                    if c.get('isGatePassCreated') is False:
+                        return 'ALERT_NO_GATE_PASS'
+                    if c.get('isGatePassCreated') is True:
+                        return 'GATE_PASS_CREATED'
+
+        # Priority 4: passStatus field
+        for k in ('passStatus', 'pass_status', 'containerPassStatus', 'gatePassStatus'):
+            if k in resp_obj and isinstance(resp_obj[k], str) and resp_obj[k].strip():
+                v = resp_obj[k].strip().upper()
+                if v in ('NOT_GENERATED', 'PASS_NOT_GENERATED'):
+                    return 'PASS NOT GENERATED'
+                if v in ('GENERATED', 'PASS_GENERATED'):
+                    return 'PASS GENERATED'
+                return v
+
+        # Priority 5: passGenerated boolean
+        for k in ('passGenerated', 'isPassGenerated', 'pass_generated'):
+            if k in resp_obj and resp_obj[k] is not None:
+                return 'PASS GENERATED' if resp_obj[k] else 'PASS NOT GENERATED'
+
+    if pass_status == 'PASS_GENERATED':
+        return 'PASS GENERATED'
+    elif pass_status == 'PASS_NOT_GENERATED':
+        return 'PASS NOT GENERATED'
+    else:
+        return 'UNKNOWN / TIMEOUT'
 
 
 class OutGateAlertManager:
@@ -114,9 +282,11 @@ class OutGateAlertManager:
     - Manages persistent logs and diagnostics
     """
 
-    def __init__(self, config: Optional[AlertConfig] = None, relay: Optional[USBRelayController] = None):
+    def __init__(self, config: Optional[AlertConfig] = None, relay: Optional[USBRelayController] = None,
+                 local_siren: Optional[LocalSirenController] = None):
         self.config = config or get_alert_config()
         self.relay = relay or get_relay_controller()
+        self.local_siren = local_siren or get_local_siren_controller()
         self._lock = threading.Lock()
         self._siren_timer: Optional[threading.Timer] = None
         self._active_alert_event_id: Optional[str] = None
@@ -162,6 +332,7 @@ class OutGateAlertManager:
         # Rule 1: Gate-In events must NEVER activate the Out-Gate siren
         if norm_type in ('GATE_IN', 'ENTRY', 'IN'):
             log.info('alert_skipped_gate_in: event_id=%s container=%s', event_id, container_number)
+            reason = extract_pass_reason(api_result, raw_response, 'UNKNOWN', norm_type)
             return {
                 'alert_id': alert_id,
                 'event_id': event_id,
@@ -171,11 +342,15 @@ class OutGateAlertManager:
                 'alert_enabled': self.config.is_enabled(),
                 'relay_status': 'NOT_REQUIRED',
                 'siren_duration': '0 Seconds',
-                'final_status': 'NO ALERT (GATE_IN)'
+                'final_status': 'NO ALERT (GATE_IN)',
+                'reason': reason,
+                'error_details': None
             }
 
         # Rule 2: Evaluate actual Container Pass Status from backend API response
         pass_status = parse_container_pass_status(api_result, raw_response)
+        reason = extract_pass_reason(api_result, raw_response, pass_status, norm_type)
+        backend_pass_status = extract_backend_pass_status(api_result, raw_response, pass_status)
         alert_enabled = self.config.is_enabled()
         hw_connected = self.relay.is_connected()
 
@@ -183,6 +358,8 @@ class OutGateAlertManager:
             'event_id': event_id,
             'container_number': container_number,
             'pass_status': pass_status,
+            'backend_pass_status': backend_pass_status,
+            'reason': reason,
             'alert_enabled': alert_enabled,
             'hw_connected': hw_connected
         })
@@ -200,7 +377,7 @@ class OutGateAlertManager:
                 'event_id': event_id,
                 'container_number': container_number,
                 'gate_type': 'GATE_OUT',
-                'backend_pass_status': 'PASS GENERATED',
+                'backend_pass_status': backend_pass_status,
                 'alert_enabled': alert_enabled,
                 'relay_status': 'NOT_REQUIRED',
                 'siren_duration': '0 Seconds',
@@ -208,10 +385,11 @@ class OutGateAlertManager:
                 'end_time': now_iso,
                 'hardware_status': 'Connected' if hw_connected else 'Disconnected',
                 'final_status': 'NO ALERT',
+                'reason': reason,
                 'error_details': None
             }
             self._record_log(result_record)
-            self._last_alert_result = f"Container {container_number}: PASS GENERATED (Siren OFF)"
+            self._last_alert_result = f"Container {container_number}: {backend_pass_status} (Siren OFF | {reason})"
             return result_record
 
         elif pass_status == 'PASS_NOT_GENERATED':
@@ -221,18 +399,47 @@ class OutGateAlertManager:
                     'event_id': event_id,
                     'container_number': container_number,
                     'gate_type': 'GATE_OUT',
-                    'backend_pass_status': 'PASS NOT GENERATED',
+                    'backend_pass_status': backend_pass_status,
                     'alert_enabled': False,
+                    'external_siren_enabled': getattr(self.config, 'external_siren_enabled', True),
+                    'local_siren_enabled': getattr(self.config, 'local_siren_enabled', True),
                     'relay_status': 'SKIPPED',
                     'siren_duration': '0 Seconds',
                     'start_time': now_iso,
                     'end_time': now_iso,
                     'hardware_status': 'Connected' if hw_connected else 'Disconnected',
                     'final_status': 'ALERT DISABLED',
+                    'reason': f"Alert Master Switch OFF | {reason}",
                     'error_details': None
                 }
                 self._record_log(result_record)
-                self._last_alert_result = f"Container {container_number}: PASS NOT GENERATED (Alert Disabled)"
+                self._last_alert_result = f"Container {container_number}: {backend_pass_status} (Alert Disabled | {reason})"
+                return result_record
+
+            ext_enabled = getattr(self.config, 'external_siren_enabled', True)
+            loc_enabled = getattr(self.config, 'local_siren_enabled', True)
+
+            if not ext_enabled and not loc_enabled:
+                result_record = {
+                    'alert_id': alert_id,
+                    'event_id': event_id,
+                    'container_number': container_number,
+                    'gate_type': 'GATE_OUT',
+                    'backend_pass_status': backend_pass_status,
+                    'alert_enabled': True,
+                    'external_siren_enabled': False,
+                    'local_siren_enabled': False,
+                    'relay_status': 'SKIPPED',
+                    'siren_duration': '0 Seconds',
+                    'start_time': now_iso,
+                    'end_time': now_iso,
+                    'hardware_status': 'Connected' if hw_connected else 'Disconnected',
+                    'final_status': 'ALERT SUPPRESSED (NO SIREN TARGET SELECTED)',
+                    'reason': f"All Sirens Disabled | {reason}",
+                    'error_details': None
+                }
+                self._record_log(result_record)
+                self._last_alert_result = f"Container {container_number}: {backend_pass_status} (All Sirens Disabled | {reason})"
                 return result_record
 
             # PASS NOT GENERATED + Alerts ON: Check duplicate
@@ -244,39 +451,60 @@ class OutGateAlertManager:
                         'event_id': event_id,
                         'container_number': container_number,
                         'gate_type': 'GATE_OUT',
-                        'backend_pass_status': 'PASS NOT GENERATED',
+                        'backend_pass_status': backend_pass_status,
                         'alert_enabled': True,
                         'relay_status': 'DUPLICATE_SKIPPED',
                         'siren_duration': '0 Seconds',
-                        'final_status': 'DUPLICATE'
+                        'final_status': 'DUPLICATE',
+                        'reason': f"Duplicate event ID already triggered | {reason}"
                     }
                 self._triggered_events.add(event_id)
 
-            # ACTIVATE SIREN FOR 8 SECONDS
+            # ACTIVATE SIRENS FOR CONFIGURED DURATION
             duration = float(getattr(self.config, 'siren_duration_seconds', 8.0) or 8.0)
-            relay_success = self._activate_siren(event_id, duration)
+            ext_success, loc_success = self._activate_siren(event_id, duration)
 
-            final_status = 'COMPLETED' if relay_success else ('HARDWARE_DISCONNECTED' if not hw_connected else 'RELAY_FAILED')
-            relay_status_str = 'SUCCESS' if relay_success else ('DISCONNECTED' if not hw_connected else 'FAILED')
+            if ext_enabled:
+                relay_status_str = 'SUCCESS' if ext_success else ('DISCONNECTED' if not hw_connected else 'FAILED')
+            else:
+                relay_status_str = 'SKIPPED'
+
+            if ext_enabled and not ext_success:
+                final_status = 'HARDWARE_DISCONNECTED' if not hw_connected else 'RELAY_FAILED'
+            elif (ext_enabled and ext_success) or (loc_enabled and loc_success):
+                final_status = 'COMPLETED'
+            else:
+                final_status = 'FAILED'
 
             result_record = {
                 'alert_id': alert_id,
                 'event_id': event_id,
                 'container_number': container_number,
                 'gate_type': 'GATE_OUT',
-                'backend_pass_status': 'PASS NOT GENERATED',
+                'backend_pass_status': backend_pass_status,
                 'alert_enabled': True,
+                'external_siren_enabled': ext_enabled,
+                'local_siren_enabled': loc_enabled,
+                'external_siren_status': relay_status_str,
+                'local_siren_status': 'SUCCESS' if loc_success else ('SKIPPED' if not loc_enabled else 'FAILED'),
                 'relay_status': relay_status_str,
                 'siren_duration': f'{int(duration)} Seconds',
                 'start_time': now_iso,
                 'end_time': None,
                 'hardware_status': 'Connected' if hw_connected else 'Disconnected',
                 'final_status': final_status,
-                'error_details': None if relay_success else self.relay.get_status().get('last_error')
+                'reason': reason,
+                'error_details': None if ext_success or loc_success else self.relay.get_status().get('last_error')
             }
             self._record_log(result_record)
             self._last_alert_triggered = now_iso
-            self._last_alert_result = f"Container {container_number}: PASS NOT GENERATED -> Siren ON for {int(duration)}s ({final_status})"
+            active_targets = []
+            if ext_enabled and ext_success:
+                active_targets.append('External Relay')
+            if loc_enabled and loc_success:
+                active_targets.append('Local Machine')
+            targets_str = ' + '.join(active_targets) if active_targets else 'None'
+            self._last_alert_result = f"Container {container_number}: {backend_pass_status} -> Siren ON [{targets_str}] for {int(duration)}s ({final_status}) | Reason: {reason}"
             return result_record
 
         else:
@@ -286,7 +514,7 @@ class OutGateAlertManager:
                 'event_id': event_id,
                 'container_number': container_number,
                 'gate_type': 'GATE_OUT',
-                'backend_pass_status': 'UNKNOWN / TIMEOUT',
+                'backend_pass_status': backend_pass_status,
                 'alert_enabled': alert_enabled,
                 'relay_status': 'NOT_REQUIRED',
                 'siren_duration': '0 Seconds',
@@ -294,62 +522,98 @@ class OutGateAlertManager:
                 'end_time': now_iso,
                 'hardware_status': 'Connected' if hw_connected else 'Disconnected',
                 'final_status': 'NO ALERT (STATUS UNKNOWN)',
-                'error_details': 'Pass status could not be confirmed generated or not generated'
+                'reason': reason,
+                'error_details': reason
             }
             self._record_log(result_record)
-            self._last_alert_result = f"Container {container_number}: Unknown Pass Status (Siren OFF)"
+            self._last_alert_result = f"Container {container_number}: {backend_pass_status} (Siren OFF | {reason})"
             return result_record
 
-    def _activate_siren(self, event_id: str, duration: float) -> bool:
-        """Non-blocking activation of relay for duration seconds."""
+    def _activate_siren(self, event_id: str, duration: float, target: str = 'all') -> tuple[bool, bool]:
+        """
+        Non-blocking activation of sirens for duration seconds.
+        Activates external relay and/or local machine siren according to configuration.
+        Returns (ext_success, loc_success).
+        """
+        ext_success = False
+        loc_success = False
+        ext_enabled = getattr(self.config, 'external_siren_enabled', True) if target in ('all', 'external') else False
+        loc_enabled = getattr(self.config, 'local_siren_enabled', True) if target in ('all', 'local') else False
+
         with self._lock:
-            # Cancel any existing countdown timer
+            # Cancel any existing external countdown timer
             if self._siren_timer and self._siren_timer.is_alive():
                 self._siren_timer.cancel()
                 self._siren_timer = None
 
-            # Command relay ON
-            success = self.relay.turn_on()
             self._active_alert_event_id = event_id
 
-            # Start 8-second deactivation timer
-            def _turn_off_callback():
-                try:
-                    self.relay.turn_off()
-                    log.info('siren_auto_deactivated_after_duration: %ss', duration)
-                except Exception as e:
-                    log.warning('siren_auto_off_failed: %s', e)
-                with self._lock:
-                    self._active_alert_event_id = None
-                    self._siren_timer = None
+            if ext_enabled:
+                ext_success = self.relay.turn_on()
+                def _turn_off_callback():
+                    try:
+                        self.relay.turn_off()
+                        log.info('siren_auto_deactivated_after_duration: %ss', duration)
+                    except Exception as e:
+                        log.warning('siren_auto_off_failed: %s', e)
+                    with self._lock:
+                        self._active_alert_event_id = None
+                        self._siren_timer = None
 
-            self._siren_timer = threading.Timer(duration, _turn_off_callback)
-            self._siren_timer.daemon = True
-            self._siren_timer.start()
+                self._siren_timer = threading.Timer(duration, _turn_off_callback)
+                self._siren_timer.daemon = True
+                self._siren_timer.start()
 
-            return success
+            if loc_enabled:
+                loc_success = self.local_siren.start(duration)
+
+            return ext_success, loc_success
 
     def stop_siren(self) -> bool:
-        """Immediately commands relay OFF and cancels active timer."""
+        """Immediately commands relay OFF and stops local machine siren and cancels active timer."""
         with self._lock:
             if self._siren_timer and self._siren_timer.is_alive():
                 self._siren_timer.cancel()
                 self._siren_timer = None
             self._active_alert_event_id = None
-            return self.relay.turn_off()
+            relay_off = self.relay.turn_off()
+            local_off = self.local_siren.stop()
+            return bool(relay_off and local_off)
+
+    def emergency_stop(self) -> bool:
+        return self.stop_siren()
 
     def set_master_switch(self, enabled: bool) -> bool:
-        """Sets master switch ON/OFF. If set to OFF, immediately silences active siren."""
+        """Sets master switch ON/OFF. If set to OFF, immediately silences active sirens."""
         res = self.config.set_enabled(enabled)
         if not enabled:
             self.stop_siren()
         return res
 
-    def trigger_test_siren(self, duration: float = 8.0) -> bool:
-        """Manual test trigger for UI verification."""
+    def set_external_siren(self, enabled: bool) -> bool:
+        """Enables or disables the external USB relay siren."""
+        res = self.config.set_external_siren(enabled)
+        if not enabled:
+            with self._lock:
+                if self._siren_timer and self._siren_timer.is_alive():
+                    self._siren_timer.cancel()
+                    self._siren_timer = None
+                self.relay.turn_off()
+        return res
+
+    def set_local_siren(self, enabled: bool) -> bool:
+        """Enables or disables the local machine system sound siren."""
+        res = self.config.set_local_siren(enabled)
+        if not enabled:
+            self.local_siren.stop()
+        return res
+
+    def trigger_test_siren(self, duration: float = 8.0, target: str = 'all') -> bool:
+        """Manual test trigger for UI verification across external and/or local machine sirens."""
         alert_id = str(uuid4())
         now_iso = datetime.now(timezone.utc).isoformat()
-        success = self._activate_siren(f"TEST-{alert_id[:8]}", duration)
+        ext_success, loc_success = self._activate_siren(f"TEST-{alert_id[:8]}", duration, target=target)
+        overall_success = ext_success or loc_success
 
         record = {
             'alert_id': alert_id,
@@ -358,18 +622,22 @@ class OutGateAlertManager:
             'gate_type': 'GATE_OUT',
             'backend_pass_status': 'MANUAL_TEST',
             'alert_enabled': self.config.is_enabled(),
-            'relay_status': 'SUCCESS' if success else 'FAILED',
+            'external_siren_enabled': self.config.external_siren_enabled,
+            'local_siren_enabled': self.config.local_siren_enabled,
+            'relay_status': 'SUCCESS' if ext_success else ('SKIPPED' if not self.config.external_siren_enabled else 'FAILED'),
+            'local_siren_status': 'SUCCESS' if loc_success else ('SKIPPED' if not self.config.local_siren_enabled else 'FAILED'),
             'siren_duration': f'{int(duration)} Seconds',
             'start_time': now_iso,
             'end_time': None,
             'hardware_status': 'Connected' if self.relay.is_connected() else 'Disconnected',
-            'final_status': 'TEST COMPLETED' if success else 'TEST FAILED',
-            'error_details': None if success else self.relay.get_status().get('last_error')
+            'final_status': 'TEST COMPLETED' if overall_success else 'TEST FAILED',
+            'reason': f"Manual diagnostic siren test ({target})",
+            'error_details': None if overall_success else self.relay.get_status().get('last_error')
         }
         self._record_log(record)
         self._last_alert_triggered = now_iso
-        self._last_alert_result = f"Manual Test: Siren ON for {int(duration)}s"
-        return success
+        self._last_alert_result = f"Manual Test: Siren ON for {int(duration)}s (Target: {target})"
+        return overall_success
 
     def _record_log(self, record: Dict[str, Any]):
         with self._lock:
@@ -378,19 +646,35 @@ class OutGateAlertManager:
                 self._logs = self._logs[-100:]
             self._save_history()
 
+    def clear_history(self):
+        """Clears all in-memory and persistent alert evaluation logs."""
+        with self._lock:
+            self._logs = []
+            self._save_history()
+            self._last_alert_triggered = None
+            self._last_alert_result = None
+
     def get_status(self) -> Dict[str, Any]:
         """Diagnostic state for UI polling."""
         hw = self.relay.get_status()
+        loc = self.local_siren.get_status()
         with self._lock:
-            is_siren_active = bool(self._siren_timer and self._siren_timer.is_alive())
+            is_relay_active = bool(self._siren_timer and self._siren_timer.is_alive()) or hw.get('relay_state') == 'ON'
+            is_local_active = self.local_siren.is_active()
+            is_siren_active = is_relay_active or is_local_active
             return {
                 'master_switch_enabled': self.config.is_enabled(),
+                'external_siren_enabled': getattr(self.config, 'external_siren_enabled', True),
+                'local_siren_enabled': getattr(self.config, 'local_siren_enabled', True),
                 'usb_relay_connected': hw.get('connected', False),
                 'siren_controlled_by_relay': True,
-                'relay_state': 'ON' if is_siren_active or hw.get('relay_state') == 'ON' else 'OFF',
+                'relay_state': 'ON' if is_relay_active else 'OFF',
+                'local_siren_state': 'ON' if is_local_active else 'OFF',
+                'is_siren_active': is_siren_active,
                 'device_description': hw.get('device_description', 'USB Relay Disconnected'),
                 'device_type': hw.get('device_type', 'NONE'),
                 'port': hw.get('port'),
+                'local_device_description': loc.get('device_description', 'Local Machine System Speaker'),
                 'last_alert_triggered': self._last_alert_triggered,
                 'last_alert_result': self._last_alert_result,
                 'recent_logs': list(reversed(self._logs[-25:]))

@@ -1,7 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from app.domain import utcnow
+
+
+def default_expires_at() -> datetime:
+    return utcnow() + timedelta(days=7)
 
 
 class Base(DeclarativeBase):
@@ -46,7 +50,11 @@ class GateEvent(Base):
     cloud_delivery_state: Mapped[str | None] = mapped_column(String(20), default='PENDING', nullable=True)
     cloud_delivery_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
-    __table_args__ = (Index('ix_gate_identity_time', 'gate_id', 'container_number', 'event_type', 'timestamp'),)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, default=default_expires_at, nullable=True)
+    __table_args__ = (
+        Index('ix_gate_identity_time', 'gate_id', 'container_number', 'event_type', 'timestamp'),
+        Index('ix_gate_events_expires_at', 'expires_at'),
+    )
 
 
 class DetectionRecord(Base):
